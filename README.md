@@ -40,7 +40,7 @@ previews may use one, and they warn when they do.
 |---|---|---|
 | FY2024-25 | unverified | Check every coefficient against the ATO's NAT 1004 Schedule 1 |
 | FY2025-26 | unverified | Same, plus the Schedule 8 study loan component (study loans are refused until then) |
-| FY2026-27 | unverified | Scales 1 to 6 and Schedule 8 entered from the ATO; still needs the Payday Super base and golden cases |
+| FY2026-27 | unverified | Scales 1 to 6, Schedule 8 and the $270,830 annual contribution base entered from the ATO; still needs golden cases |
 
 ## Slots
 

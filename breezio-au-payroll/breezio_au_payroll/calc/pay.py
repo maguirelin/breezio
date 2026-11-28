@@ -48,7 +48,7 @@ def _cents(value: Decimal) -> Decimal:
 
 def calculate(lines: list[PayLine], *, period: str, profile: payg.TaxProfile,
               employment_basis: str, table: TaxTable,
-              ote_quarter_to_date: Decimal = Decimal("0")) -> PayResult:
+              ote_to_date: Decimal = Decimal("0")) -> PayResult:
     earnings = [l for l in lines if l.category not in PRE_TAX | {"deduction"}]
     gross = _cents(sum((l.amount for l in earnings), Decimal("0")))
     sacrifice = _cents(sum((l.amount for l in lines if l.category in PRE_TAX), Decimal("0")))
@@ -63,7 +63,7 @@ def calculate(lines: list[PayLine], *, period: str, profile: payg.TaxProfile,
     if net < 0:
         raise ValueError("deductions are larger than pay after tax")
     ote = sum((l.amount for l in earnings if l.is_ote), Decimal("0"))
-    sg = superannuation.guarantee(ote, table, ote_quarter_to_date=ote_quarter_to_date)
+    sg = superannuation.guarantee(ote, table, ote_to_date=ote_to_date)
     hours = sum((l.hours for l in earnings if l.is_ote), Decimal("0"))
     warnings = []
     if not table.verified:

@@ -148,3 +148,14 @@ def test_preview_adds_the_study_loan_component(env):
     r = env.api.post(f"{API}/preview", json={
         "employee_id": item["id"], "payment_date": "2026-07-09", "lines": [{"amount": "3000"}]})
     assert r.status_code == 200 and r.json()["payg"] == "648"
+
+
+def test_preview_caps_super_at_the_annual_base(env):
+    item = _employee(env, tfn=VALID_TFN, pay_frequency="monthly")
+    r = env.api.post(f"{API}/preview", json={
+        "employee_id": item["id"], "payment_date": "2027-05-17",
+        "lines": [{"category": "bonus", "amount": "100000"}], "ote_to_date": "206250"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body["super_guarantee"], body["super_capped"], body["super_cap_period"]) == (
+        "7749.60", True, "year")

@@ -41,7 +41,8 @@ class TaxTable:
     no_tfn_rates: dict[str, Decimal]
     stsl: dict[str, tuple[Band, ...]] | None
     sg_rate: Decimal | None
-    max_contribution_base_quarterly: Decimal | None
+    max_contribution_base: Decimal | None
+    base_period: str            # "quarter" (to 30 June 2026) or "year" (Payday Super)
 
     @property
     def verified(self) -> bool:
@@ -67,6 +68,13 @@ def _bands(label: str, rows) -> tuple[Band, ...]:
     return bands
 
 
+def _base_period(sup: dict) -> str:
+    period = sup.get("base_period", "quarter")
+    if period not in ("quarter", "year"):
+        raise TableError(f"super base_period must be quarter or year, not {period!r}")
+    return period
+
+
 def parse_table(data: dict) -> TaxTable:
     scales = {str(scale): _bands(f"Scale {scale}", rows)
               for scale, rows in (data.get("scales") or {}).items()}
@@ -84,7 +92,8 @@ def parse_table(data: dict) -> TaxTable:
         no_tfn_rates={k: Decimal(str(v)) for k, v in (data.get("no_tfn_rates") or {}).items()},
         stsl=stsl,
         sg_rate=_d(sup.get("sg_rate")),
-        max_contribution_base_quarterly=_d(sup.get("max_contribution_base_quarterly")),
+        max_contribution_base=_d(sup.get("max_contribution_base")),
+        base_period=_base_period(sup),
     )
 
 

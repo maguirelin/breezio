@@ -221,14 +221,45 @@ def test_super_guarantee_at_12_percent():
     assert (r.guarantee, r.capped, r.cap_known) == (D("240.00"), False, True)
 
 
-def test_super_is_capped_at_the_quarterly_base():
-    r = superannuation.guarantee(D("2000"), FY26, ote_quarter_to_date=D("61000"))
-    assert (r.ote_counted, r.guarantee, r.capped) == (D("1500"), D("180.00"), True)
+def test_super_to_june_2026_is_capped_at_the_quarterly_base():
+    r = superannuation.guarantee(D("2000"), FY26, ote_to_date=D("61000"))
+    assert (r.ote_counted, r.guarantee, r.capped, r.base_period) == (
+        D("1500"), D("180.00"), True, "quarter")
 
 
-def test_super_without_a_known_base_is_uncapped_and_says_so():
-    r = superannuation.guarantee(D("2000"), FY27, ote_quarter_to_date=D("99999"))
-    assert (r.guarantee, r.cap_known) == (D("240.00"), False)
+def test_fy2026_27_base_is_270830_a_year():
+    assert (FY27.max_contribution_base, FY27.base_period) == (D("270830"), "year")
+
+
+# The ATO's worked example (Maximum contribution base, Example 1): Michael is
+# paid $18,750 a month, then a $100,000 bonus on 17 May 2027.
+
+def test_ato_example_base_pay_below_the_base():
+    r = superannuation.guarantee(D("18750"), FY27, ote_to_date=D("187500"))
+    assert (r.guarantee, r.capped) == (D("2250.00"), False)
+
+
+def test_ato_example_bonus_crosses_the_base():
+    r = superannuation.guarantee(D("100000"), FY27, ote_to_date=D("206250"))
+    assert (r.ote_counted, r.guarantee, r.capped) == (D("64580"), D("7749.60"), True)
+
+
+def test_ato_example_no_more_super_once_the_base_is_reached():
+    r = superannuation.guarantee(D("18750"), FY27, ote_to_date=D("306250"))
+    assert (r.ote_counted, r.guarantee, r.capped) == (D("0"), D("0.00"), True)
+
+
+def test_a_table_without_a_base_is_uncapped_and_says_so():
+    table = parse_table({"financial_year": "x", "effective_from": "2024-07-01",
+                         "effective_to": "2025-06-30", "super": {"sg_rate": 0.12}})
+    r = superannuation.guarantee(D("2000"), table, ote_to_date=D("999999"))
+    assert (r.guarantee, r.cap_known, r.base_period) == (D("240.00"), False, None)
+
+
+def test_an_unknown_base_period_is_rejected():
+    with pytest.raises(TableError, match="base_period"):
+        parse_table({"financial_year": "x", "effective_from": "2024-07-01",
+                     "effective_to": "2025-06-30", "super": {"sg_rate": 0.12, "base_period": "month"}})
 
 
 # ── leave ──

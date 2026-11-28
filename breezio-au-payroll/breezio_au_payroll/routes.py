@@ -184,7 +184,9 @@ class PreviewIn(BaseModel):
     payment_date: date
     period: str | None = None
     lines: list[PreviewLineIn]
-    ote_quarter_to_date: Decimal = Decimal("0")
+    # Qualifying earnings already paid in the cap period: this quarter for pay
+    # dates to 30 June 2026, this financial year from 1 July 2026.
+    ote_to_date: Decimal = Field(default=Decimal("0"), ge=0)
 
 
 # ── lookups ───────────────────────────────────────────────────────────────────
@@ -252,6 +254,7 @@ def serialize_result(r: pay_calc.PayResult) -> dict:
         "super_guarantee": str(r.super_guarantee.guarantee),
         "super_ote_counted": str(r.super_guarantee.ote_counted),
         "super_capped": r.super_guarantee.capped,
+        "super_cap_period": r.super_guarantee.base_period,
         "salary_sacrifice_super": str(r.salary_sacrifice_super),
         "annual_leave_hours": str(r.leave.annual_hours),
         "personal_leave_hours": str(r.leave.personal_hours),
@@ -381,7 +384,7 @@ async def preview_pay(body: PreviewIn, company_id=Depends(get_current_company_id
         result = pay_calc.calculate(
             [pay_calc.PayLine(**l.model_dump()) for l in body.lines], period=period,
             profile=profile_of(e), employment_basis=e.employment_basis, table=table,
-            ote_quarter_to_date=body.ote_quarter_to_date)
+            ote_to_date=body.ote_to_date)
     except (TableError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from None
     return serialize_result(result)

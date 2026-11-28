@@ -11,5 +11,5 @@
   },
   "no_tfn_rates": {"resident": 0.47, "foreign": 0.45},
   "stsl": null,
-  "super": {"sg_rate": 0.115, "max_contribution_base_quarterly": 65070}
+  "super": {"sg_rate": 0.115, "max_contribution_base": 65070, "base_period": "quarter"}
 }
