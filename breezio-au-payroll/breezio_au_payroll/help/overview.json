@@ -1,7 +1,7 @@
 {
   "id": "breezio-au-payroll.overview",
   "title": "Set up and edit employees",
-  "summary": "The Employees page lists everyone you pay. Open an employee to edit their personal, tax, pay, super and bank details.",
+  "summary": "The Employees page lists everyone you pay. Open an employee to set them up tab by tab: employment details, salary and wages, leave, deductions, superannuation, expenses, taxes, payment details, standard pay and pay history.",
   "keywords": [
     "payroll",
     "employees",
@@ -27,6 +27,16 @@
     },
     {
       "text": "Click an employee's name, or Add employee, to open their page. Fill in each section and press Save. The tax file number and bank account number are write-only: the page shows only their last three digits, and leaving the field blank keeps the one on file. Archive an employee who has left; they stay on record but are not added to new pay runs.",
+      "labels": {},
+      "image": null,
+      "capture": {
+        "route": "/payroll",
+        "selector": "main",
+        "actions": []
+      }
+    },
+    {
+      "text": "On Salary and wages, Deductions, Superannuation and Expenses, allocate the pay items the employee uses. Give an item a standard hours, amount or percentage and it goes on every new pay run; Standard pay shows the result. Leave shows balances and takes adjustments, such as hours carried over from a previous payroll. Pay history holds what was paid earlier this financial year, month by month.",
       "labels": {},
       "image": null,
       "capture": {

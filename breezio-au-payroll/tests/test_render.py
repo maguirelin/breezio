@@ -160,17 +160,21 @@ def test_every_class_the_module_uses_exists_in_core():
     assert missing == [], missing
 
 
-# ── employee edit page ──
+# ── employee page (tabs) ──
 
-FORM = {"first_name": "Jo", "last_name": "Citizen", "email": "jo@example.com",
-        "date_of_birth": "1990-02-03", "start_date": "2026-07-01", "end_date": "",
-        "employment_basis": "P", "residency": "resident", "tax_free_threshold": "on",
-        "medicare_variation": "none", "tfn_status": "not_provided", "tfn": "",
-        "income_type": "SAW", "country_code": "au", "pay_frequency": "weekly",
-        "rate_unit": "hour", "pay_rate": "35.50", "ordinary_hours_per_week": "30",
-        "award_code": "MA000004", "classification": "Retail Employee Level 1",
-        "super_fund_usi": "STA0100AU", "super_fund_abn": "", "super_member_number": "123",
-        "bank_bsb": "062-000", "bank_account": "", "bank_account_name": "JO CITIZEN"}
+DETAILS = {"first_name": "Jo", "last_name": "Citizen", "email": "jo@example.com",
+           "date_of_birth": "1990-02-03", "gender": "F", "start_date": "2026-07-01", "end_date": "",
+           "employment_category": "permanent", "employment_basis": "P", "award_code": "MA000004",
+           "classification": "Retail Employee Level 1", "payslip_delivery": "email",
+           "payslip_email": "jo@example.com"}
+SALARY = {"rate_unit": "hour", "pay_rate": "35.50", "pay_frequency": "weekly",
+          "ordinary_hours_per_week": "30", "wage_gl_account": ""}
+TAXES = {"tfn_status": "not_provided", "tfn": "", "residency": "resident",
+         "tax_free_threshold": "on", "tax_free_threshold__shown": "1", "medicare_variation": "none",
+         "study_loan__shown": "1", "income_type": "SAW", "country_code": "au",
+         "withholding_variation_rate": "", "tax_offsets_annual": "0", "extra_tax_per_pay": "0"}
+BANK = {"bank_bsb": "062-000", "bank_account": "", "bank_account_name": "JO CITIZEN"}
+SUPER = {"super_fund_usi": "STA0100AU", "super_fund_abn": "", "super_member_number": "123"}
 
 
 def _blank(env) -> str:
@@ -178,69 +182,129 @@ def _blank(env) -> str:
     return str(env.rows("aupay_employee")[0]["id"])
 
 
+def _save(env, eid, tab, data):
+    return env.post(f"/payroll/employees/{eid}/save?tab={tab}", data=data)
+
+
+def _items(env):
+    return {i["code"]: i for i in env.api.get("/api/payroll/pay-items").json()["items"]}
+
+
 def test_the_list_links_to_each_employee(env):
     eid = _blank(env)
     assert f'href="/payroll/employees/{eid}"' in env.get("/payroll").text
 
 
-def test_edit_page_shows_every_section(env):
+def test_every_tab_renders(env):
     eid = _blank(env)
-    page = env.get(f"/payroll/employees/{eid}").text
-    for heading in ("Personal", "Tax", "Pay", "Superannuation", "Bank"):
-        assert f">{heading}</h3>" in page
-    assert "Not on file" in page and "Save" in page
+    expected = {"details": ">Personal</h3>", "salary": ">Pay details</h3>",
+                "leave": ">Leave balances</h3>", "deductions": "Allocated deductions pay items",
+                "super": ">Super fund</h3>", "expenses": "Allocated expenses pay items",
+                "taxes": ">Tax table calculations</h3>", "bank": ">Bank account</h3>",
+                "standard": ">Standard pay</h3>", "history": "Year to date"}
+    for tab, marker in expected.items():
+        page = env.get(f"/payroll/employees/{eid}?tab={tab}")
+        assert page.status_code == 200, tab
+        assert marker in page.text, tab
+        assert 'class="tab-link tab-link--active"' in page.text
 
 
-def test_saving_the_form_updates_the_employee(env):
+def test_saving_each_tab_updates_only_its_fields(env):
     eid = _blank(env)
-    r = env.post(f"/payroll/employees/{eid}/save",
-                 data={**FORM, "tfn": "123 456 782", "bank_account": "12345678"})
+    r = _save(env, eid, "details", DETAILS)
     assert r.status_code == 200, r.headers
     assert "Saved Jo Citizen" in r.headers["HX-Trigger"]
-    assert "On file: *** *** 782" in r.text and "On file: ***678" in r.text
-    assert "123456782" not in r.text and "12345678" not in r.text
+    assert _save(env, eid, "salary", SALARY).status_code == 200
+    assert _save(env, eid, "super", SUPER).status_code == 200
+    r = _save(env, eid, "taxes", {**TAXES, "tfn": "123 456 782"})
+    assert "On file: *** *** 782" in r.text and "123456782" not in r.text
+    r = _save(env, eid, "bank", {**BANK, "bank_account": "12345678"})
+    assert "On file: ***678" in r.text and "12345678" not in r.text
     [row] = env.rows("aupay_employee")
-    assert (row["first_name"], row["employment_basis"], row["pay_frequency"]) == ("Jo", "P", "weekly")
-    assert (str(row["pay_rate"]), row["country_code"], row["tfn_status"]) == ("35.5000", "AU", "provided")
+    assert (row["first_name"], row["gender"], row["employment_basis"]) == ("Jo", "F", "P")
+    assert (row["pay_frequency"], str(row["pay_rate"]), row["country_code"]) == ("weekly", "35.5000", "AU")
+    assert row["tfn_status"] == "provided" and row["super_fund_usi"] == "STA0100AU"
     assert row["tax_free_threshold"] is True and row["study_loan"] is False
+
+
+def test_salary_tab_shows_the_derived_hourly_rate(env):
+    eid = _blank(env)
+    _save(env, eid, "salary", {"rate_unit": "annual", "pay_rate": "73112", "pay_frequency": "weekly",
+                               "ordinary_hours_per_week": "38", "wage_gl_account": ""})
+    page = env.get(f"/payroll/employees/{eid}?tab=salary").text
+    assert "Hourly rate: $37.0000" in page and "Hours in a pay cycle: 38" in page
 
 
 def test_blank_secret_fields_keep_what_is_on_file(env):
     eid = _blank(env)
-    env.post(f"/payroll/employees/{eid}/save",
-             data={**FORM, "tfn": "123456782", "bank_account": "12345678"})
+    _save(env, eid, "taxes", {**TAXES, "tfn": "123456782"})
+    _save(env, eid, "bank", {**BANK, "bank_account": "12345678"})
     before = env.rows("aupay_employee")[0]
-    env.post(f"/payroll/employees/{eid}/save",
-             data={**FORM, "tfn_status": "provided", "first_name": "Joanne"})
+    _save(env, eid, "taxes", {**TAXES, "tfn_status": "provided"})
+    _save(env, eid, "bank", BANK)
     after = env.rows("aupay_employee")[0]
-    assert after["first_name"] == "Joanne"
     assert after["tfn_cipher"] == before["tfn_cipher"]
     assert after["bank_account_cipher"] == before["bank_account_cipher"]
 
 
 def test_an_unticked_box_is_saved_as_no(env):
     eid = _blank(env)
-    form = {k: v for k, v in FORM.items() if k != "tax_free_threshold"}
-    env.post(f"/payroll/employees/{eid}/save", data=form)
+    form = {k: v for k, v in TAXES.items() if k != "tax_free_threshold"}
+    _save(env, eid, "taxes", form)
     assert env.rows("aupay_employee")[0]["tax_free_threshold"] is False
 
 
 def test_a_rejected_save_keeps_the_form_and_says_why(env):
     eid = _blank(env)
-    r = env.post(f"/payroll/employees/{eid}/save", data={**FORM, "tfn": "123456789"})
+    r = _save(env, eid, "taxes", {**TAXES, "tfn": "123456789"})
     assert r.status_code == 422 and r.text == ""      # nothing swapped: the typed values stay
     assert "not a valid tax file number" in r.headers["HX-Trigger"]
-    assert env.rows("aupay_employee")[0]["first_name"] == "New"
 
 
-def test_archive_and_restore_from_the_page(env):
+def test_allocate_set_standard_and_remove_a_pay_item(env):
     eid = _blank(env)
-    r = env.post(f"/payroll/employees/{eid}/archive")
-    assert r.headers["HX-Redirect"] == f"/payroll/employees/{eid}"
-    assert "is archived" in env.get(f"/payroll/employees/{eid}").text
-    assert "New employee" in env.get("/payroll?show=archived").text
-    env.post(f"/payroll/employees/{eid}/restore")
-    assert env.rows("aupay_employee")[0]["archived_at"] is None
+    env.api.post("/api/payroll/pay-items", json={
+        "code": "UNION", "name": "Union fees", "kind": "deduction", "category": "deduction"})
+    union = _items(env)["UNION"]
+    r = env.post(f"/payroll/employees/{eid}/items?tab=deductions",
+                 data={"pay_item_id": union["id"], "standard_amount": "12.50"})
+    assert r.headers.get("HX-Redirect") == f"/payroll/employees/{eid}?tab=deductions"
+    page = env.get(f"/payroll/employees/{eid}?tab=deductions").text
+    assert "Union fees" in page
+    [alloc] = [a for a in env.api.get(f"/api/payroll/employees/{eid}/pay-items").json()["items"]
+               if a["pay_item"]["code"] == "UNION"]
+    env.post(f"/payroll/employees/{eid}/items/{alloc['id']}?tab=deductions",
+             data={"standard_amount": "20"})
+    standard = env.api.get(f"/api/payroll/employees/{eid}/standard-pay").json()
+    assert any(l["code"] == "UNION" and l["amount"] == "20.00" for l in standard["lines"])
+    env.post(f"/payroll/employees/{eid}/items/{alloc['id']}/remove?tab=deductions")
+    assert "Union fees" not in env.get(f"/payroll/employees/{eid}?tab=deductions").text.split("Add pay item")[0]
+
+
+def test_leave_adjustment_from_the_page(env):
+    eid = _blank(env)
+    r = env.post(f"/payroll/employees/{eid}/leave", data={
+        "leave_type": "annual", "kind": "carry_over", "hours": "5.846", "effective_date": "2026-06-30",
+        "note": "From previous payroll"})
+    assert r.headers.get("HX-Redirect") == f"/payroll/employees/{eid}?tab=leave"
+    page = env.get(f"/payroll/employees/{eid}?tab=leave").text
+    assert "From previous payroll" in page and "5.846" in page
+
+
+def test_pay_history_saves_a_month(env):
+    eid = _blank(env)
+    items = _items(env)
+    hist = env.api.get(f"/api/payroll/employees/{eid}/pay-history", params={"month": "2026-07-01"}).json()
+    form = {"month": "2026-07-01"}
+    for i, entry in enumerate(hist["entries"]):
+        form[f"pay_item_id_{i}"] = entry["pay_item"]["id"]
+        form[f"hours_{i}"] = "0"
+        form[f"amount_{i}"] = "5000" if entry["pay_item"]["code"] == "BASE_HOURLY" else "0"
+    r = env.post(f"/payroll/employees/{eid}/history", data=form)
+    assert r.headers.get("HX-Redirect") == f"/payroll/employees/{eid}?tab=history&month=2026-07"
+    page = env.get(f"/payroll/employees/{eid}?tab=history&month=2026-07").text
+    assert 'value="5000.00"' in page and "5,000.00" in page
+    assert items["BASE_HOURLY"]["id"]
 
 
 def test_an_unknown_employee_goes_back_to_the_list(env):
@@ -250,8 +314,18 @@ def test_an_unknown_employee_goes_back_to_the_list(env):
 
 def test_an_edited_employee_is_paid_from_their_new_rate(env):
     eid = _blank(env)
-    env.post(f"/payroll/employees/{eid}/save", data={**FORM, "tfn": "123456782"})
+    _save(env, eid, "salary", SALARY)
+    _save(env, eid, "taxes", {**TAXES, "tfn": "123456782"})
     run = env.api.post("/api/payroll/pay-runs", json={
         "period": "weekly", "period_start": "2026-07-03", "period_end": "2026-07-09",
         "payment_date": "2026-07-09"}).json()
     assert run["payslips"][0]["gross"] == "1065.00"   # 30 h x $35.50
+
+
+def test_archive_and_restore_from_the_page(env):
+    eid = _blank(env)
+    r = env.post(f"/payroll/employees/{eid}/archive")
+    assert r.headers["HX-Redirect"] == f"/payroll/employees/{eid}"
+    assert "is archived" in env.get(f"/payroll/employees/{eid}").text
+    env.post(f"/payroll/employees/{eid}/restore")
+    assert env.rows("aupay_employee")[0]["archived_at"] is None

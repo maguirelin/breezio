@@ -47,3 +47,32 @@ def test_does_nothing_before_the_table_exists(tmp_path):
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'fresh.db'}")
     _upgrade(engine)
     assert "aupay_settings" not in sa.inspect(engine).get_table_names()
+
+
+MIGRATION_2 = MIGRATION.with_name("aupay_002_payroll_details.py")
+
+
+def _upgrade_2(engine) -> None:
+    spec = importlib.util.spec_from_file_location("aupay_002", MIGRATION_2)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with engine.begin() as conn:
+        module.op = Operations(MigrationContext.configure(conn))
+        module.upgrade()
+
+
+def test_0_3_0_adds_columns_to_shipped_tables_and_keeps_rows(tmp_path):
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'm2.db'}")
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE aupay_employee (id VARCHAR(36) PRIMARY KEY, first_name VARCHAR(100))"))
+        conn.execute(sa.text("CREATE TABLE aupay_payslip_line (id VARCHAR(36) PRIMARY KEY, code VARCHAR(30))"))
+        conn.execute(sa.text("INSERT INTO aupay_employee VALUES ('1', 'Jo')"))
+    _upgrade_2(engine)
+    _upgrade_2(engine)   # a second start changes nothing
+    cols = {c["name"] for c in sa.inspect(engine).get_columns("aupay_employee")}
+    assert {"gender", "tax_offsets_annual", "withholding_variation_rate"} <= cols
+    line_cols = {c["name"] for c in sa.inspect(engine).get_columns("aupay_payslip_line")}
+    assert {"kind", "percent", "auto"} <= line_cols
+    with engine.begin() as conn:
+        row = conn.execute(sa.text("SELECT first_name, employment_category FROM aupay_employee")).one()
+    assert tuple(row) == ("Jo", "permanent")

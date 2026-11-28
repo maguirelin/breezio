@@ -71,6 +71,9 @@ GOLDEN: list[tuple[date, str, str, dict, str]] = [
     (FY27, "weekly", "3000", {**LOAN, **FOREIGN}, "1188"),
     (FY27, "fortnightly", "3000", LOAN, "646"),
     (FY27, "monthly", "6500", LOAN, "1400"),
+    # Tax offsets (checked the same day): 1.9% weekly, 8.3% monthly, never below zero
+    (FY27, "weekly", "1000", {"tax_offsets_annual": D("2600")}, "89"),
+    (FY27, "monthly", "1000", {"tax_offsets_annual": D("2600")}, "0"),
 ]
 
 

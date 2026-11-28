@@ -82,7 +82,7 @@ def test_editing_lines_recalculates(env):
     assert r.status_code == 201, r.text
     slip = r.json()["payslips"][0]
     assert slip["net"] == "2380.00" and slip["deductions"] == "50.00"
-    line_id = next(l["id"] for l in slip["lines"] if l["code"] == "ORD")
+    line_id = next(l["id"] for l in slip["lines"] if l["code"] == "BASE_HOURLY")
     r = env.api.patch(f"{API}/pay-runs/{run['id']}/payslips/{slip['id']}/lines/{line_id}",
                       json={"hours": "80"})
     assert r.json()["payslips"][0]["gross"] == "3200.00"
@@ -213,3 +213,130 @@ def test_another_company_cannot_see_a_pay_run(env):
     with env.as_company(env.other_company_id):
         assert env.api.get(f"{API}/pay-runs/{run['id']}").status_code == 404
         assert env.api.get(f"{API}/pay-runs").json()["items"] == []
+
+
+# ── 0.3.0: salaried staff, leave, standard pay, employer costs ──
+
+def _salaried(env, **kw):
+    return _employee(env, rate_unit="annual", pay_rate="73112", pay_frequency="weekly",
+                     ordinary_hours_per_week="38", **kw)
+
+
+def _items(env):
+    return {i["code"]: i for i in env.api.get(f"{API}/pay-items").json()["items"]}
+
+
+WEEK = {"period": "weekly", "period_start": "2026-07-03", "period_end": "2026-07-09",
+        "payment_date": "2026-07-09"}
+
+
+def test_new_employees_get_the_default_allocation(env):
+    e = _salaried(env)
+    codes = [a["pay_item"]["code"] for a in env.api.get(f"{API}/employees/{e['id']}/pay-items").json()["items"]]
+    assert codes == ["BASE_SALARY", "ANNUAL_LEAVE", "PERSONAL_LEAVE", "LWOP", "BONUS", "PAYG", "SG"]
+
+
+def test_salaried_pay_and_derived_hourly_rate(env):
+    e = _salaried(env)
+    assert e["hourly_rate"] == 37.0 and e["hours_per_pay"] == 38.0
+    [slip] = _run(env, **WEEK)["payslips"]
+    [base] = slip["lines"]
+    assert (base["code"], base["amount"], base["hours"], base["auto"]) == ("BASE_SALARY", "1406.00", "38", True)
+
+
+def test_annual_leave_moves_pay_from_base_salary(env):
+    e = _salaried(env)
+    run = _run(env, **WEEK)
+    slip = run["payslips"][0]
+    r = env.api.post(f"{API}/pay-runs/{run['id']}/payslips/{slip['id']}/lines",
+                     json={"pay_item_id": _items(env)["ANNUAL_LEAVE"]["id"], "hours": "7.6"})
+    slip = r.json()["payslips"][0]
+    base = next(l for l in slip["lines"] if l["code"] == "BASE_SALARY")
+    leave = next(l for l in slip["lines"] if l["code"] == "ANNUAL_LEAVE")
+    assert (base["hours"], base["amount"]) == ("30.4", "1124.80")
+    assert (leave["amount"], leave["rate"]) == ("281.20", "37")
+    assert slip["gross"] == "1406.00" and slip["annual_leave_taken"] == "7.6000"
+
+
+def test_leave_without_pay_reduces_a_salary(env):
+    e = _salaried(env)
+    run = _run(env, **WEEK)
+    slip = run["payslips"][0]
+    r = env.api.post(f"{API}/pay-runs/{run['id']}/payslips/{slip['id']}/lines",
+                     json={"pay_item_id": _items(env)["LWOP"]["id"], "hours": "7.6"})
+    slip = r.json()["payslips"][0]
+    assert slip["gross"] == "1124.80"
+    assert slip["annual_leave_hours"] == "2.3385"            # 30.4 h x 4/52
+
+
+def test_standard_pay_fills_new_runs(env):
+    e = _salaried(env)
+    env.api.post(f"{API}/pay-items", json={"code": "UNION", "name": "Union fees",
+                                           "kind": "deduction", "category": "deduction"})
+    env.api.post(f"{API}/employees/{e['id']}/pay-items",
+                 json={"pay_item_id": _items(env)["UNION"]["id"], "standard_amount": "12.50"})
+    slip = _run(env, **WEEK)["payslips"][0]
+    assert any(l["code"] == "UNION" and l["amount"] == "12.50" for l in slip["lines"])
+    assert slip["deductions"] == "12.50"
+
+
+def test_offsets_and_extra_tax_reach_the_pay_run(env):
+    _employee(env, tax_offsets_annual="2600", extra_tax_per_pay="10")
+    [slip] = _run(env)["payslips"]
+    # fortnightly 3040: 610 - 3.8% x 2600 (99) + 10
+    assert slip["payg"] == "521.00"
+
+
+def test_employer_costs_are_journalled(env, verified):
+    e = _employee(env)
+    env.api.post(f"{API}/pay-items", json={"code": "WCOMP", "name": "Workers compensation",
+                                           "kind": "expense", "category": "expense",
+                                           "calc_method": "percent", "default_percent": "2",
+                                           "is_ote": False})
+    env.api.post(f"{API}/pay-items", json={"code": "XSUPER", "name": "Employer additional super",
+                                           "kind": "super", "super_type": "employer_additional",
+                                           "category": "employer_super", "is_ote": False})
+    items = _items(env)
+    run = _run(env)
+    slip = run["payslips"][0]
+    env.api.post(f"{API}/pay-runs/{run['id']}/payslips/{slip['id']}/lines",
+                 json={"pay_item_id": items["WCOMP"]["id"]})
+    r = env.api.post(f"{API}/pay-runs/{run['id']}/payslips/{slip['id']}/lines",
+                     json={"pay_item_id": items["XSUPER"]["id"], "amount": "100"})
+    slip = r.json()["payslips"][0]
+    assert slip["net"] == "2430.00"                     # unchanged by employer costs
+    assert (slip["employer_expenses"], slip["employer_super_extra"]) == ("60.80", "100.00")
+    env.api.post(f"{API}/pay-runs/{run['id']}/finalise")
+    entries = {(e["account"], e["debit"], e["credit"])
+               for e in env.api.get(f"{API}/pay-runs/{run['id']}/journal").json()["entries"]}
+    assert ("6120", "60.80", "0.00") in entries and ("2195", "0.00", "60.80") in entries
+    assert ("6110", "464.80", "0.00") in entries and ("2160", "0.00", "464.80") in entries
+    r = env.api.post(f"{API}/pay-runs/{run['id']}/post")
+    assert r.status_code == 200, r.text
+
+
+def test_leave_balance_follows_finalised_runs_and_adjustments(env, verified):
+    e = _salaried(env)
+    env.api.post(f"{API}/employees/{e['id']}/leave-adjustments", json={
+        "leave_type": "annual", "kind": "carry_over", "hours": "5.846", "effective_date": "2026-06-30"})
+    run = _run(env, **WEEK)
+    slip = run["payslips"][0]
+    env.api.post(f"{API}/pay-runs/{run['id']}/payslips/{slip['id']}/lines",
+                 json={"pay_item_id": _items(env)["ANNUAL_LEAVE"]["id"], "hours": "7.6"})
+    env.api.post(f"{API}/pay-runs/{run['id']}/finalise")
+    leave = env.api.get(f"{API}/employees/{e['id']}/leave", params={"as_of": "2026-07-31"}).json()
+    annual = next(b for b in leave["balances"] if b["leave_type"] == "annual")
+    # carry 5.846 ; this year: accrued 38 x 4/52 = 2.9231, taken 7.6
+    assert (annual["carry_over"], annual["year_to_date"], annual["total"]) == ("5.846", "-4.677", "1.169")
+
+
+def test_opening_pay_history_counts_toward_the_super_cap(env, verified):
+    e = _employee(env, pay_frequency="monthly", rate_unit="annual", pay_rate="300000")
+    items = _items(env)
+    env.api.put(f"{API}/employees/{e['id']}/pay-history", json={
+        "month": "2026-07-01", "entries": [{"pay_item_id": items["BASE_SALARY"]["id"], "amount": "270830"}]})
+    run = _run(env, period="monthly", period_start="2026-08-01", period_end="2026-08-31",
+               payment_date="2026-08-31")
+    assert run["payslips"][0]["super_guarantee"] == "0.00"
+    ytd = env.api.get(f"{API}/employees/{e['id']}/pay-history", params={"month": "2026-07-01"}).json()
+    assert ytd["year_to_date"]["gross"] == "270830.00"

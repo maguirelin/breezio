@@ -306,3 +306,75 @@ def test_non_ote_earnings_attract_no_super():
     lines = [pay.PayLine("OT", "overtime", D("500"), is_ote=False)]
     r = pay.calculate(lines, period="weekly", profile=RESIDENT, employment_basis="F", table=FY26)
     assert r.super_guarantee.guarantee == D("0.00")
+
+
+# ── 0.3.0: tax adjustments ──
+
+@pytest.mark.parametrize("earnings,period,offsets,expected", [
+    (D("1000"), "weekly", D("2600"), D("89")),          # 138 - 1.9% x 2600 (49)
+    (D("2000"), "fortnightly", D("2600"), D("177")),    # 276 - 3.8% x 2600 (98.8 -> 99)
+    (D("13000"), "quarterly", D("2600"), D("1144")),    # 1794 - 25% x 2600 (650)
+    (D("300"), "weekly", D("2600"), D("0")),            # never below zero
+])
+def test_tax_offsets_come_off_each_pay(earnings, period, offsets, expected):
+    profile = payg.TaxProfile(tax_offsets_annual=offsets)
+    assert payg.withholding(earnings, period, profile, FY27) == expected
+
+
+def test_foreign_residents_get_no_tax_offsets():
+    profile = payg.TaxProfile(residency="foreign", tax_offsets_annual=D("2600"))
+    assert payg.withholding(D("1000"), "weekly", profile, FY27) == D("300")
+
+
+def test_a_withholding_variation_replaces_the_scales():
+    profile = payg.TaxProfile(variation_rate=D("20"))
+    assert payg.withholding(D("1000.75"), "weekly", profile, FY27) == D("200")
+
+
+def test_extra_tax_is_added_to_every_pay():
+    profile = payg.TaxProfile(extra_tax=D("50"))
+    assert payg.withholding(D("1000"), "weekly", profile, FY27) == D("188")
+    assert payg.withholding(D("0"), "weekly", profile, FY27) == D("0")
+
+
+# ── 0.3.0: pay item kinds ──
+
+def test_percent_deduction_salary_sacrifice_and_employer_extras():
+    lines = [pay.PayLine("BASE", "gross", D("2000"), hours=D("76")),
+             pay.PayLine("UNION", "deduction", D("0"), kind="deduction", percent=D("1")),
+             pay.PayLine("SS", "salary_sacrifice_super", D("0"), is_ote=False, kind="super",
+                         super_type="salary_sacrifice", percent=D("5")),
+             pay.PayLine("XSUPER", "employer_super", D("50"), is_ote=False, kind="super",
+                         super_type="employer_additional"),
+             pay.PayLine("WCOMP", "expense", D("0"), is_ote=False, kind="expense", percent=D("2"))]
+    r = pay.calculate(lines, period="fortnightly", profile=RESIDENT, employment_basis="F", table=FY27)
+    assert r.salary_sacrifice_super == D("100.00")      # 5% of OTE 2000
+    assert r.taxable_gross == D("1900.00")
+    assert r.deductions == D("20.00")                   # 1% of gross
+    assert r.employer_super_extra == D("50.00")
+    assert r.employer_expenses == D("40.00")            # 2% of gross, not taken from pay
+    assert r.net == r.gross - r.salary_sacrifice_super - r.payg - r.deductions
+
+
+def test_leave_without_pay_records_hours_and_accrues_nothing():
+    lines = [pay.PayLine("BASE", "gross", D("1124.80"), hours=D("30.4")),
+             pay.PayLine("LWOP", "unpaid_leave", D("0"), taxable=False, is_ote=False,
+                         hours=D("7.6"), leave_type="lwop")]
+    r = pay.calculate(lines, period="weekly", profile=RESIDENT, employment_basis="F", table=FY27)
+    assert r.leave_taken["lwop"] == D("7.6")
+    assert r.leave.annual_hours == (D("30.4") * 4 / 52).quantize(D("0.0001"))
+
+
+def test_paid_leave_counts_as_taken_and_still_accrues():
+    lines = [pay.PayLine("BASE", "gross", D("1124.80"), hours=D("30.4")),
+             pay.PayLine("AL", "paid_leave", D("281.20"), hours=D("7.6"), leave_type="annual")]
+    r = pay.calculate(lines, period="weekly", profile=RESIDENT, employment_basis="F", table=FY27)
+    assert r.gross == D("1406.00") and r.leave_taken["annual"] == D("7.6")
+    assert r.leave.annual_hours == (D("38") * 4 / 52).quantize(D("0.0001"))
+
+
+@pytest.mark.parametrize("hours,owed", [(D("20"), False), (D("35"), True)])
+def test_under_18s_get_super_only_over_30_hours_a_week(hours, owed):
+    lines = [pay.PayLine("BASE", "gross", D("600"), hours=hours)]
+    r = pay.calculate(lines, period="weekly", profile=RESIDENT, employment_basis="C", table=FY27, age=17)
+    assert (r.super_guarantee.guarantee > 0) is owed

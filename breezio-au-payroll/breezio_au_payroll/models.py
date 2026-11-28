@@ -55,6 +55,8 @@ PAY_ITEM_CATEGORIES = {
     "salary_sacrifice_super": "Salary sacrifice - super",
     "salary_sacrifice_other": "Salary sacrifice - other",
     "lump_sum": "Lump sum", "deduction": "Deduction", "resc": "Reportable employer super",
+    "employer_super": "Employer additional super", "expense": "Employer expense",
+    "unpaid_leave": "Leave without pay",
 }
 
 
@@ -100,6 +102,16 @@ class Employee(Base):
     address: Mapped[dict] = mapped_column(sa.JSON(), nullable=False, default=dict)
     start_date: Mapped[date | None] = mapped_column(sa.Date(), nullable=True)
     end_date: Mapped[date | None] = mapped_column(sa.Date(), nullable=True)
+    # 0.3.0 (migrations/aupay_002_payroll_details.py): employment and payslip details.
+    gender: Mapped[str] = mapped_column(sa.String(1), nullable=False, server_default="")
+    employment_category: Mapped[str] = mapped_column(sa.String(10), nullable=False, server_default="permanent")
+    payslip_delivery: Mapped[str] = mapped_column(sa.String(10), nullable=False, server_default="email")
+    payslip_email: Mapped[str] = mapped_column(sa.String(200), nullable=False, server_default="")
+    wage_gl_account: Mapped[str] = mapped_column(sa.String(30), nullable=False, server_default="")
+    # Tax adjustments from the employee's withholding declaration / ATO variation.
+    withholding_variation_rate: Mapped[float | None] = mapped_column(sa.Numeric(6, 2), nullable=True)
+    tax_offsets_annual: Mapped[float] = mapped_column(sa.Numeric(12, 2), nullable=False, server_default="0")
+    extra_tax_per_pay: Mapped[float] = mapped_column(sa.Numeric(12, 2), nullable=False, server_default="0")
 
     # ── tax ──
     employment_basis: Mapped[str] = mapped_column(sa.String(1), nullable=False, server_default="F")
@@ -157,6 +169,16 @@ class PayItem(Base):
     # Ordinary time earnings: counts toward the super guarantee.
     is_ote: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, server_default=sa.true())
     gl_account: Mapped[str] = mapped_column(sa.String(30), nullable=False, server_default="")
+    # 0.3.0: what the item does in a pay run.
+    kind: Mapped[str] = mapped_column(sa.String(12), nullable=False, server_default="wage")
+    wage_basis: Mapped[str] = mapped_column(sa.String(8), nullable=False, server_default="hourly")
+    rate_multiplier: Mapped[float] = mapped_column(sa.Numeric(6, 4), nullable=False, server_default="1")
+    leave_type: Mapped[str] = mapped_column(sa.String(12), nullable=False, server_default="")
+    super_type: Mapped[str] = mapped_column(sa.String(20), nullable=False, server_default="")
+    calc_method: Mapped[str] = mapped_column(sa.String(10), nullable=False, server_default="fixed")
+    default_amount: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    default_percent: Mapped[float] = mapped_column(sa.Numeric(7, 4), nullable=False, server_default="0")
+    liability_account: Mapped[str] = mapped_column(sa.String(30), nullable=False, server_default="")
     archived_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
 
     __table_args__ = (sa.UniqueConstraint("company_id", "code", name="uq_aupay_pay_item_code"),)
@@ -224,6 +246,12 @@ class Payslip(Base):
     net: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
     ote: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
     super_guarantee: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    # 0.3.0: employer costs on top of pay (extra super, other expenses) and
+    # the hours of leave paid out this pay.
+    employer_super_extra: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    employer_expenses: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    annual_leave_taken: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False, server_default="0")
+    personal_leave_taken: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False, server_default="0")
     annual_leave_hours: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False, server_default="0")
     personal_leave_hours: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False, server_default="0")
     error: Mapped[str] = mapped_column(sa.Text(), nullable=False, server_default="")
@@ -252,3 +280,86 @@ class PayslipLine(Base):
     is_ote: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, server_default=sa.true())
     gl_account: Mapped[str] = mapped_column(sa.String(30), nullable=False, server_default="")
     position: Mapped[int] = mapped_column(sa.Integer(), nullable=False, server_default="0")
+    # 0.3.0: the pay item a line came from and how the engine treats it.
+    pay_item_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid(as_uuid=True), nullable=True)
+    kind: Mapped[str] = mapped_column(sa.String(12), nullable=False, server_default="wage")
+    leave_type: Mapped[str] = mapped_column(sa.String(12), nullable=False, server_default="")
+    super_type: Mapped[str] = mapped_column(sa.String(20), nullable=False, server_default="")
+    percent: Mapped[float] = mapped_column(sa.Numeric(7, 4), nullable=False, server_default="0")
+    liability_account: Mapped[str] = mapped_column(sa.String(30), nullable=False, server_default="")
+    # The automatic base salary line, which shrinks by the leave and unpaid hours taken.
+    auto: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, server_default=sa.false())
+
+
+# ── 0.3.0: per-employee pay items, leave and opening balances ────────────────
+
+PAY_ITEM_KINDS = {"wage": "Salary and wages", "deduction": "Deduction",
+                  "super": "Superannuation", "expense": "Employer expense", "tax": "Tax"}
+LEAVE_TYPES = {"annual": "Annual leave", "personal": "Personal/carer's leave",
+               "lwop": "Leave without pay"}
+SUPER_TYPES = {"sg": "Superannuation guarantee", "salary_sacrifice": "Salary sacrifice",
+               "employer_additional": "Employer additional"}
+
+
+class EmployeePayItem(Base):
+    """A pay item allocated to one employee, with its standard amount.
+
+    Allocated items are the ones a pay run offers for this employee. A standard
+    amount, hours or percentage puts the item on every new pay run (the
+    employee's "standard pay"); leave them at zero to allocate without paying.
+    """
+
+    __tablename__ = "aupay_employee_pay_item"
+
+    id: Mapped[uuid.UUID] = _id_column()
+    company_id: Mapped[uuid.UUID] = _company_column()
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("aupay_employee.id", ondelete="CASCADE"), nullable=False, index=True)
+    pay_item_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("aupay_pay_item.id", ondelete="CASCADE"), nullable=False)
+    standard_hours: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False, server_default="0")
+    standard_amount: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    standard_percent: Mapped[float] = mapped_column(sa.Numeric(7, 4), nullable=False, server_default="0")
+    position: Mapped[int] = mapped_column(sa.Integer(), nullable=False, server_default="0")
+
+    __table_args__ = (sa.UniqueConstraint("employee_id", "pay_item_id", name="uq_aupay_employee_pay_item"),)
+
+
+class LeaveAdjustment(Base):
+    """Hours added to (or taken from) a leave balance outside pay runs: the
+    balance carried over from a previous system, or a correction."""
+
+    __tablename__ = "aupay_leave_adjustment"
+
+    id: Mapped[uuid.UUID] = _id_column()
+    company_id: Mapped[uuid.UUID] = _company_column()
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("aupay_employee.id", ondelete="CASCADE"), nullable=False, index=True)
+    leave_type: Mapped[str] = mapped_column(sa.String(12), nullable=False)
+    kind: Mapped[str] = mapped_column(sa.String(12), nullable=False, server_default="adjustment")
+    hours: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False)
+    effective_date: Mapped[date] = mapped_column(sa.Date(), nullable=False)
+    note: Mapped[str] = mapped_column(sa.String(200), nullable=False, server_default="")
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False, default=_now)
+
+
+class PayHistory(Base):
+    """Opening year-to-date pay for one employee, one pay item, one month:
+    what was paid before this module (or before the employee joined it) in the
+    current financial year. It counts toward year-to-date totals and the super
+    maximum contribution base."""
+
+    __tablename__ = "aupay_pay_history"
+
+    id: Mapped[uuid.UUID] = _id_column()
+    company_id: Mapped[uuid.UUID] = _company_column()
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("aupay_employee.id", ondelete="CASCADE"), nullable=False, index=True)
+    pay_item_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("aupay_pay_item.id", ondelete="CASCADE"), nullable=False)
+    month: Mapped[date] = mapped_column(sa.Date(), nullable=False)   # first day of the month
+    hours: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False, server_default="0")
+    amount: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+
+    __table_args__ = (sa.UniqueConstraint("employee_id", "pay_item_id", "month",
+                                          name="uq_aupay_pay_history"),)

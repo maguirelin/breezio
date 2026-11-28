@@ -14,7 +14,7 @@ celerp.modules.api.api_request.
 PLUGIN_MANIFEST = {
     # ── Identity ──────────────────────────────────────────────────────────────
     "name": "breezio-au-payroll",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "display_name": "AU Payroll",
     "description": "Australian payroll: employees, PAYG withholding, super and leave.",
     "license": "LicenseRef-Breezio-Proprietary",
@@ -63,6 +63,9 @@ PLUGIN_MANIFEST = {
         "aupay_pay_run": "include",
         "aupay_payslip": "include",
         "aupay_payslip_line": "include",
+        "aupay_employee_pay_item": "include",
+        "aupay_leave_adjustment": "include",
+        "aupay_pay_history": "include",
         "aupay_keys": "exclude",
     },
 

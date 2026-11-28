@@ -37,6 +37,22 @@ class TaxProfile:
     medicare_variation: str = "none"     # none | half | full
     tfn_status: str = "provided"         # provided | applied | under18 | pensioner | not_provided
     study_loan: bool = False
+    # An ATO-approved withholding variation: this percentage of earnings replaces
+    # the schedules entirely. None when there is no variation.
+    variation_rate: Decimal | None = None
+    # Tax offsets the employee claims in their withholding declaration, per year.
+    tax_offsets_annual: Decimal = Decimal("0")
+    # Extra withholding the employee asked for, added to every pay.
+    extra_tax: Decimal = Decimal("0")
+
+
+# The share of a yearly tax offset taken off each pay (NAT 1004 Schedule 1;
+# confirmed with the ATO Tax Withheld Calculator on 29 Nov 2026: a $2,600
+# offset takes $49 off a weekly pay and $216 off a monthly one).
+OFFSET_SHARE = {"weekly": Decimal("0.019"), "fortnightly": Decimal("0.038"),
+                "monthly": Decimal("0.083"), "quarterly": Decimal("0.25")}
+# Offsets are claimed by Australian residents with a TFN (Scales 1, 2, 5, 6).
+OFFSET_SCALES = {"1", "2", "5", "6"}
 
 
 def _floor(value: Decimal) -> Decimal:
@@ -93,6 +109,14 @@ def withholding(earnings: Decimal, period: str, profile: TaxProfile, table: TaxT
     earnings = Decimal(earnings)
     if earnings <= 0:
         return Decimal("0")
+    return scheduled_withholding(earnings, period, profile, table) + Decimal(profile.extra_tax or 0)
+
+
+def scheduled_withholding(earnings: Decimal, period: str, profile: TaxProfile,
+                          table: TaxTable) -> Decimal:
+    """The schedule amount, before any extra tax the employee asked for."""
+    if profile.variation_rate is not None:
+        return _floor(_floor(earnings) * Decimal(profile.variation_rate) / 100)
     scale = scale_for(profile)
     if scale == "4":
         key = "foreign" if profile.residency == "foreign" else "resident"
@@ -101,7 +125,11 @@ def withholding(earnings: Decimal, period: str, profile: TaxProfile, table: TaxT
     weekly = weekly_amount(x, table.bands(scale))
     if profile.study_loan:
         weekly += weekly_amount(x, study_loan_bands(profile, table))
-    return _to_period(_nearest_dollar(weekly), period)
+    tax = _to_period(_nearest_dollar(weekly), period)
+    offsets = Decimal(profile.tax_offsets_annual or 0)
+    if offsets > 0 and scale in OFFSET_SCALES:
+        tax = max(tax - _nearest_dollar(offsets * OFFSET_SHARE[period]), Decimal("0"))
+    return tax
 
 
 def study_loan_bands(profile: TaxProfile, table: TaxTable):

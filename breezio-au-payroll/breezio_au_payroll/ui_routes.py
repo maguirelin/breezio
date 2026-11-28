@@ -165,16 +165,19 @@ def setup_ui_routes(app) -> None:
     _setup_pay_run_routes(app)
 
 
-# ── employee edit page ────────────────────────────────────────────────────────
+# ── employee page (tabs) ──────────────────────────────────────────────────────
 
 EMPLOYEE_FORM_ID = "payroll-employee-form"
 CHOICES = {
     "employment_basis": list(BASIS.items()),
+    "employment_category": [("permanent", "Permanent"), ("temporary", "Temporary (includes fixed-term)")],
+    "gender": [("", "Not stated"), ("F", "Female"), ("M", "Male"), ("X", "Indeterminate/intersex/unspecified")],
+    "payslip_delivery": [("email", "To be emailed"), ("print", "To be printed"), ("none", "Not delivered")],
     "residency": [("resident", "Australian resident"), ("foreign", "Foreign resident"),
                   ("whm", "Working holiday maker")],
     "medicare_variation": [("none", "No variation"), ("half", "Half exemption"),
                            ("full", "Full exemption")],
-    "tfn_status": [("provided", "Provided"), ("applied", "Applied for"),
+    "tfn_status": [("provided", "Employee has a tax file number"), ("applied", "Applied for"),
                    ("under18", "Under 18, earning under the threshold"),
                    ("pensioner", "Pensioner"), ("not_provided", "Not provided")],
     "income_type": [("SAW", "Salary and wages"), ("CHP", "Closely held payee"),
@@ -183,44 +186,87 @@ CHOICES = {
                     ("JPD", "Joint petroleum development area"), ("VOL", "Voluntary agreement"),
                     ("LAB", "Labour hire"), ("OSP", "Other specified payments")],
     "pay_frequency": [(p, p.capitalize()) for p in ("weekly", "fortnightly", "monthly", "quarterly")],
-    "rate_unit": [("hour", "Per hour"), ("annual", "Per year (salary)")],
+    "rate_unit": [("annual", "Salary"), ("hour", "Hourly")],
 }
-# (section, [(field, label, kind)]); kind: text | date | number | select | check | secret
-EMPLOYEE_SECTIONS = [
-    ("Personal", [("first_name", "First name", "text"), ("last_name", "Last name", "text"),
-                  ("email", "Email", "text"), ("date_of_birth", "Date of birth", "date"),
-                  ("start_date", "Start date", "date"), ("end_date", "End date", "date")]),
-    ("Tax", [("employment_basis", "Employment basis", "select"),
-             ("residency", "Residency for tax", "select"),
-             ("tax_free_threshold", "Claims the tax-free threshold", "check"),
-             ("medicare_variation", "Medicare levy variation", "select"),
-             ("study_loan", "Has a study or training support loan", "check"),
-             ("tfn_status", "Tax file number", "select"),
-             ("tfn", "TFN (leave blank to keep the one on file)", "secret"),
-             ("income_type", "STP income type", "select"),
-             ("country_code", "Country code (STP)", "text")]),
-    ("Pay", [("pay_frequency", "Pay frequency", "select"), ("rate_unit", "Rate is", "select"),
-             ("pay_rate", "Rate", "number"),
-             ("ordinary_hours_per_week", "Ordinary hours per week", "number"),
-             ("award_code", "Award code", "text"), ("classification", "Classification", "text")]),
-    ("Superannuation", [("super_fund_usi", "Fund USI", "text"), ("super_fund_abn", "Fund ABN", "text"),
+# tab: (label, [(section title, [(field, label, kind)])], item kinds shown on the tab)
+# kind: text | date | number | select | check | secret
+TABS = {
+    "details": ("Employment details", [
+        ("Personal", [("first_name", "First name", "text"), ("last_name", "Last name", "text"),
+                      ("email", "Email", "text"), ("date_of_birth", "Date of birth", "date"),
+                      ("gender", "Gender", "select")]),
+        ("Employment", [("start_date", "Start date", "date"), ("end_date", "Termination date", "date"),
+                        ("employment_category", "Employment category", "select"),
+                        ("employment_basis", "Employment basis", "select"),
+                        ("award_code", "Award code", "text"),
+                        ("classification", "Employment classification", "text")]),
+        ("Pay slips", [("payslip_delivery", "Default pay slip delivery", "select"),
+                       ("payslip_email", "Pay slip email", "text")]),
+    ], ()),
+    "salary": ("Salary and wages", [
+        ("Pay details", [("rate_unit", "Pay basis", "select"),
+                         ("pay_rate", "Annual salary or hourly rate ($)", "number"),
+                         ("pay_frequency", "Pay cycle", "select"),
+                         ("ordinary_hours_per_week", "Ordinary hours per week", "number"),
+                         ("wage_gl_account", "Wage expense account (blank: 6100)", "text")]),
+    ], ("wage",)),
+    "leave": ("Leave", [], ()),
+    "deductions": ("Deductions", [], ("deduction",)),
+    "super": ("Superannuation", [
+        ("Super fund", [("super_fund_usi", "Fund USI", "text"), ("super_fund_abn", "Fund ABN", "text"),
                         ("super_member_number", "Member number", "text")]),
-    ("Bank", [("bank_bsb", "BSB", "text"),
-              ("bank_account", "Account number (leave blank to keep the one on file)", "secret"),
-              ("bank_account_name", "Account name", "text")]),
-]
-CHECKBOXES = [f for _s, fields in EMPLOYEE_SECTIONS for f, _l, k in fields if k == "check"]
+    ], ("super",)),
+    "expenses": ("Expenses", [], ("expense",)),
+    "taxes": ("Taxes", [
+        ("Tax details", [("tfn_status", "Tax file number (TFN) status", "select"),
+                         ("tfn", "Tax file number (leave blank to keep the one on file)", "secret")]),
+        ("Tax table calculations", [
+            ("residency", "Residency for tax", "select"),
+            ("tax_free_threshold", "Claims the tax-free threshold", "check"),
+            ("medicare_variation", "Medicare levy variation", "select"),
+            ("study_loan", "Has a study or training support loan", "check"),
+            ("income_type", "Income type", "select"), ("country_code", "Country code (STP)", "text"),
+            ("withholding_variation_rate", "Withholding variation rate % (blank: none)", "number"),
+            ("tax_offsets_annual", "Total rebates (tax offsets) per year ($)", "number"),
+            ("extra_tax_per_pay", "Extra tax per pay ($)", "number")]),
+    ], ("tax",)),
+    "bank": ("Payment details", [
+        ("Bank account", [("bank_bsb", "BSB", "text"),
+                          ("bank_account", "Account number (leave blank to keep the one on file)", "secret"),
+                          ("bank_account_name", "Account name", "text")]),
+    ], ()),
+    "standard": ("Standard pay", [], ()),
+    "history": ("Pay history", [], ()),
+}
+NUMBER_FIELDS = {"pay_rate", "ordinary_hours_per_week", "withholding_variation_rate",
+                 "tax_offsets_annual", "extra_tax_per_pay"}
 EMPLOYEE_ERROR = "This employee could not be loaded, so none of their details are shown."
+ITEM_KIND_LABEL = {"wage": "wage", "deduction": "deduction", "super": "superannuation",
+                   "expense": "expense", "tax": "tax"}
+
+
+def _tab_of(request: Request) -> str:
+    tab = request.query_params.get("tab") or "details"
+    return tab if tab in TABS else "details"
+
+
+def _tab_bar(employee_id: str, active: str) -> Div:
+    return Div(*[A(label, href=f"/payroll/employees/{employee_id}?tab={key}",
+                   cls=f"tab-link {'tab-link--active' if key == active else ''}")
+                 for key, (label, _s, _k) in TABS.items()], cls="tab-bar")
 
 
 def _field(employee: dict, field: str, label: str, kind: str, *, can_edit: bool) -> Div:
     value = employee.get(field)
     disabled = {} if can_edit else {"disabled": True}
     if kind == "select":
-        control = Select(*[Option(text, value=key, selected=key == value) for key, text in CHOICES[field]],
+        control = Select(*[Option(text, value=key, selected=key == (value or ""))
+                           for key, text in CHOICES[field]],
                          name=field, cls="form-input", aria_label=label, **disabled)
     elif kind == "check":
-        return Div(Label(Input(type="checkbox", name=field, value="on", checked=bool(value), **disabled),
+        # The hidden marker says the box was on the form, so an unticked box saves as "no".
+        return Div(Input(type="hidden", name=f"{field}__shown", value="1"),
+                   Label(Input(type="checkbox", name=field, value="on", checked=bool(value), **disabled),
                          " ", label, cls="form-label--inline"), cls="form-group form-group--inline")
     elif kind == "secret":
         masked = employee.get("tfn_masked" if field == "tfn" else "bank_account_masked")
@@ -235,19 +281,194 @@ def _field(employee: dict, field: str, label: str, kind: str, *, can_edit: bool)
     return Div(Label(label, cls="form-label"), control, cls="form-group")
 
 
-def _employee_form(employee: dict, *, can_edit: bool) -> Form:
-    sections = [Div(H3(title, cls="section-title"),
-                    *[_field(employee, f, label, kind, can_edit=can_edit) for f, label, kind in fields],
-                    cls="section-card")
-                for title, fields in EMPLOYEE_SECTIONS]
+def _derived(employee: dict, tab: str) -> list:
+    """Read-only figures worked out from the fields, shown beside them."""
+    if tab == "details" and employee.get("age") is not None:
+        return [P(f"Calculated age: {employee['age']}", cls="form-hint")]
+    if tab == "salary":
+        return [P(f"Hourly rate: ${employee.get('hourly_rate', 0):,.4f}. "
+                  f"Hours in a pay cycle: {employee.get('hours_per_pay', 0):g}.", cls="form-hint")]
+    return []
+
+
+def _employee_form(employee: dict, tab: str, *, can_edit: bool) -> Form | str:
+    _label, sections, _kinds = TABS[tab]
+    if not sections:
+        return ""
+    blocks = [Div(H3(title, cls="section-title"),
+                  *[_field(employee, f, label, kind, can_edit=can_edit) for f, label, kind in fields],
+                  cls="section-card")
+              for title, fields in sections]
     actions = (Div(Button("Save", type="submit", cls="btn btn--primary"), cls="form-actions")
                if can_edit else "")
-    return Form(*sections, actions, id=EMPLOYEE_FORM_ID, cls="form-card",
-                hx_post=f"/payroll/employees/{employee['id']}/save",
+    return Form(*blocks, *_derived(employee, tab), actions, id=EMPLOYEE_FORM_ID, cls="form-card",
+                hx_post=f"/payroll/employees/{employee['id']}/save?tab={tab}",
                 hx_target=f"#{EMPLOYEE_FORM_ID}", hx_swap="outerHTML")
 
 
-def _employee_view(employee: dict, *, can_edit: bool) -> Div:
+def _allocated_table(employee_id: str, tab: str, allocations: list[dict], kinds: tuple, *,
+                     can_edit: bool) -> Table:
+    head = Thead(Tr(Th("Name"), Th("Type"), Th("Standard hours", cls="text-right"),
+                    Th("Standard amount ($)", cls="text-right"), Th("Standard %", cls="text-right"),
+                    Th("", cls="cell--actions")))
+    rows = []
+    for a in allocations:
+        item = a["pay_item"]
+        if item["kind"] not in kinds:
+            continue
+        automatic = item["code"] in ("BASE_SALARY", "BASE_HOURLY", "PAYG", "SG")
+        kind_text = (item["wage_basis"].capitalize() if item["kind"] == "wage"
+                     else ITEM_KIND_LABEL.get(item["kind"], item["kind"]).capitalize())
+        if automatic or not can_edit:
+            cells = [Td(f"{a['standard_hours']:g}" if a["standard_hours"] else EMPTY, cls="cell--number"),
+                     Td(_money(a["standard_amount"]) if a["standard_amount"] else EMPTY, cls="cell--number"),
+                     Td(f"{a['standard_percent']:g}" if a["standard_percent"] else EMPTY, cls="cell--number"),
+                     Td("Automatic" if automatic else "")]
+        else:
+            form_id = f"alloc-{a['id']}"
+            def num(name, value, label):
+                return Input(type="number", name=name, value=f"{value:g}" if value else "", step="0.0001",
+                             min="0", cls="form-input form-input--narrow", form=form_id, aria_label=label)
+            cells = [Td(num("standard_hours", a["standard_hours"], f"{item['name']} standard hours")),
+                     Td(num("standard_amount", a["standard_amount"], f"{item['name']} standard amount")),
+                     Td(num("standard_percent", a["standard_percent"], f"{item['name']} standard percent")),
+                     Td(Form(Button("Save", type="submit", cls="btn btn--sm btn--ghost"), id=form_id,
+                             hx_post=f"/payroll/employees/{employee_id}/items/{a['id']}?tab={tab}",
+                             hx_swap="none"),
+                        Button("Remove", type="button", cls="btn btn--sm btn--ghost",
+                               hx_post=f"/payroll/employees/{employee_id}/items/{a['id']}/remove?tab={tab}",
+                               hx_swap="none"))]
+        rows.append(Tr(Td(item["name"]), Td(kind_text), *cells))
+    if not rows:
+        rows = [Tr(Td("None allocated yet.", colspan="6", cls="text-muted"))]
+    return Table(head, Tbody(*rows), cls="data-table")
+
+
+def _allocate_form(employee_id: str, tab: str, items: list[dict], allocations: list[dict],
+                   kinds: tuple) -> Form | str:
+    taken = {a["pay_item"]["id"] for a in allocations}
+    choices = [i for i in items if i["kind"] in kinds and i["id"] not in taken and not i["archived"]]
+    if not choices:
+        return P("Every pay item of this type is already allocated. Add new pay items in "
+                 "payroll settings.", cls="form-hint")
+    return Form(
+        Div(Label("Add pay item", cls="form-label"),
+            Select(*[Option(i["name"], value=i["id"]) for i in choices], name="pay_item_id",
+                   cls="form-input", aria_label="Pay item to allocate"), cls="form-group"),
+        Div(Label("Standard hours", cls="form-label"),
+            Input(type="number", name="standard_hours", step="0.0001", min="0", cls="form-input"),
+            cls="form-group"),
+        Div(Label("Standard amount ($)", cls="form-label"),
+            Input(type="number", name="standard_amount", step="0.01", min="0", cls="form-input"),
+            cls="form-group"),
+        Div(Label("Standard %", cls="form-label"),
+            Input(type="number", name="standard_percent", step="0.0001", min="0", max="100",
+                  cls="form-input"), cls="form-group"),
+        Div(Button("Allocate", type="submit", cls="btn btn--primary"), cls="form-actions"),
+        hx_post=f"/payroll/employees/{employee_id}/items?tab={tab}", hx_swap="none", cls="form-card")
+
+
+def _leave_block(employee_id: str, leave: dict, *, can_edit: bool) -> Div:
+    head = Thead(Tr(Th("Leave"), Th("Carry over (h)", cls="text-right"),
+                    Th("Year to date (h)", cls="text-right"), Th("Total (h)", cls="text-right")))
+    rows = [Tr(Td(b["name"]), Td(f"{float(b['carry_over']):,.3f}", cls="cell--number"),
+               Td(f"{float(b['year_to_date']):,.3f}", cls="cell--number"),
+               Td(f"{float(b['total']):,.2f}", cls="cell--number")) for b in leave["balances"]]
+    parts = [Div(H3("Leave balances", cls="section-title"),
+                 P(f"As at {leave['as_of']}. Accrued in finalised pay runs, less leave taken, plus "
+                   "carry-over and adjustments.", cls="form-hint"),
+                 Table(head, Tbody(*rows), cls="data-table"), cls="section-card")]
+    if can_edit:
+        parts.append(Form(
+            H3("Balance adjustment", cls="section-title"),
+            Div(Label("Leave", cls="form-label"),
+                Select(Option("Annual leave", value="annual"), Option("Personal/carer's leave", value="personal"),
+                       name="leave_type", cls="form-input", aria_label="Leave"), cls="form-group"),
+            Div(Label("Type", cls="form-label"),
+                Select(Option("Carry over (opening balance)", value="carry_over"),
+                       Option("Adjustment", value="adjustment"),
+                       name="kind", cls="form-input", aria_label="Adjustment type"), cls="form-group"),
+            Div(Label("Hours (negative to take away)", cls="form-label"),
+                Input(type="number", name="hours", step="0.001", required=True, cls="form-input"),
+                cls="form-group"),
+            Div(Label("Effective date", cls="form-label"),
+                Input(type="date", name="effective_date", required=True, cls="form-input"), cls="form-group"),
+            Div(Label("Note", cls="form-label"),
+                Input(type="text", name="note", maxlength="200", cls="form-input"), cls="form-group"),
+            Div(Button("Adjust balance", type="submit", cls="btn btn--primary"), cls="form-actions"),
+            hx_post=f"/payroll/employees/{employee_id}/leave", hx_swap="none", cls="form-card"))
+    if leave["adjustments"]:
+        parts.append(Div(H3("Adjustments", cls="section-title"), Table(
+            Thead(Tr(Th("Date"), Th("Leave"), Th("Type"), Th("Hours", cls="text-right"), Th("Note"))),
+            Tbody(*[Tr(Td(a["effective_date"]), Td(a["leave_type"].capitalize()),
+                       Td("Carry over" if a["kind"] == "carry_over" else "Adjustment"),
+                       Td(a["hours"], cls="cell--number"), Td(a["note"] or EMPTY))
+                    for a in leave["adjustments"]]), cls="data-table"), cls="section-card"))
+    return Div(*parts)
+
+
+def _standard_block(standard: dict) -> Div:
+    head = Thead(Tr(Th("Pay item"), Th("Hours", cls="text-right"), Th("Rate", cls="text-right"),
+                    Th("Amount ($)", cls="text-right")))
+    rows = [Tr(Td(l["name"]), Td(l["hours"] if float(l["hours"]) else EMPTY, cls="cell--number"),
+               Td(l["rate"] if float(l["rate"]) else EMPTY, cls="cell--number"),
+               Td(_money(l["amount"]), cls="cell--number")) for l in standard["lines"]]
+    parts = [H3("Standard pay", cls="section-title"),
+             P("What every new pay run starts with for this employee: base pay from the pay basis, "
+               "plus each allocated item with a standard amount, hours or percentage.", cls="form-hint"),
+             Table(head, Tbody(*rows), cls="data-table")]
+    r = standard.get("result")
+    if r:
+        parts.append(Table(Tbody(*[Tr(Td(label), Td(_money(r[key]), cls="cell--number")) for label, key in (
+            ("Gross pay", "gross"), ("PAYG withholding", "payg"), ("Deductions", "deductions"),
+            ("Net pay", "net"), ("Super guarantee", "super_guarantee"))]), cls="data-table"))
+        if r.get("warnings"):
+            parts += [P(w, cls="form-hint") for w in r["warnings"]]
+    elif standard.get("error"):
+        parts.append(flash(standard["error"], kind="error"))
+    return Div(*parts, cls="section-card")
+
+
+def _history_block(employee_id: str, history: dict, *, can_edit: bool) -> Div:
+    month = history["month"][:7]
+    picker = Form(Div(Label("Pay history for", cls="form-label"),
+                      Input(type="month", name="month", value=month, cls="form-input",
+                            aria_label="Month"), cls="form-group"),
+                  Input(type="hidden", name="tab", value="history"),
+                  Div(Button("Show", type="submit", cls="btn btn--sm btn--ghost"), cls="form-actions"),
+                  method="get", action=f"/payroll/employees/{employee_id}", cls="form-card")
+    rows = []
+    for i, entry in enumerate(history["entries"]):
+        item = entry["pay_item"]
+        disabled = {} if can_edit else {"disabled": True}
+        rows.append(Tr(Td(item["name"]), Td(ITEM_KIND_LABEL.get(item["kind"], item["kind"]).capitalize()),
+                       Td(Input(type="hidden", name=f"pay_item_id_{i}", value=item["id"]),
+                          Input(type="number", name=f"hours_{i}", value=entry["hours"], step="0.0001",
+                                min="0", cls="form-input form-input--narrow",
+                                aria_label=f"{item['name']} hours", **disabled)),
+                       Td(Input(type="number", name=f"amount_{i}", value=entry["amount"], step="0.01",
+                                cls="form-input form-input--narrow",
+                                aria_label=f"{item['name']} amount", **disabled))))
+    ytd = history["year_to_date"]
+    table = Table(Thead(Tr(Th("Pay item"), Th("Type"), Th("Activity (hrs)"), Th("Activity ($)"))),
+                  Tbody(*rows), cls="data-table")
+    form = Form(Input(type="hidden", name="month", value=history["month"]), table,
+                (Div(Button("Save month", type="submit", cls="btn btn--primary"), cls="form-actions")
+                 if can_edit else ""),
+                hx_post=f"/payroll/employees/{employee_id}/history", hx_swap="none", cls="form-card")
+    return Div(picker,
+               P("Opening balances: pay before this employee was paid in Celerp this financial year. "
+                 "They count toward year-to-date totals and the super maximum contribution base.",
+                 cls="form-hint"),
+               form,
+               Div(H3("Year to date", cls="section-title"), Table(Tbody(
+                   Tr(Td("Gross pay"), Td(_money(ytd["gross"]), cls="cell--number")),
+                   Tr(Td("PAYG withheld"), Td(_money(ytd["payg"]), cls="cell--number")),
+                   Tr(Td("Super guarantee"), Td(_money(ytd["super_guarantee"]), cls="cell--number"))),
+                   cls="data-table"), cls="section-card"))
+
+
+def _employee_view(employee: dict, tab: str, *, can_edit: bool, extra: dict) -> Div:
     actions = []
     if can_edit:
         verb = "restore" if employee["archived"] else "archive"
@@ -255,17 +476,39 @@ def _employee_view(employee: dict, *, can_edit: bool) -> Div:
                               hx_post=f"/payroll/employees/{employee['id']}/{verb}", hx_swap="none"))
     notices = [flash("This employee is archived and is left out of new pay runs.", kind="info")
                ] if employee["archived"] else []
+    _label, _sections, kinds = TABS[tab]
+    body = [_employee_form(employee, tab, can_edit=can_edit)]
+    if "error" in extra:
+        body.append(flash(extra["error"], kind="error"))
+    elif kinds:
+        body.append(Div(H3(f"Allocated {TABS[tab][0].lower()} pay items", cls="section-title"),
+                        _allocated_table(employee["id"], tab, extra["allocations"], kinds,
+                                         can_edit=can_edit), cls="section-card"))
+        if can_edit and kinds != ("tax",):
+            body.append(_allocate_form(employee["id"], tab, extra["items"], extra["allocations"], kinds))
+    elif tab == "leave":
+        body.append(_leave_block(employee["id"], extra["leave"], can_edit=can_edit))
+    elif tab == "standard":
+        body.append(_standard_block(extra["standard"]))
+    elif tab == "history":
+        body.append(_history_block(employee["id"], extra["history"], can_edit=can_edit))
     return Div(breadcrumbs([("Payroll", None), ("Employees", "/payroll"), (employee["name"], None)]),
-               page_header(employee["name"], *actions), *notices,
-               _employee_form(employee, can_edit=can_edit))
+               page_header(employee["name"], *actions), *notices, _tab_bar(employee["id"], tab), *body)
 
 
-def _employee_body(form) -> dict:
-    """The PATCH body from the submitted form. Blank secrets are left out, so the
-    stored TFN and account number stay; blank dates are cleared."""
+def _employee_body(form, tab: str) -> dict:
+    """The PATCH body from one tab's form. A field that was not on the form is left
+    alone. Blank secrets are left out, so the stored TFN and account number stay;
+    blank dates and numbers are cleared."""
     body: dict = {}
-    for _title, fields in EMPLOYEE_SECTIONS:
+    for _title, fields in TABS[tab][1]:
         for field, _label, kind in fields:
+            if kind == "check":
+                if f"{field}__shown" in form:
+                    body[field] = (form.get(field) or "") == "on"
+                continue
+            if field not in form:
+                continue
             raw = (form.get(field) or "").strip()
             if kind == "check":
                 body[field] = raw == "on"
@@ -276,12 +519,13 @@ def _employee_body(form) -> dict:
                 body[field] = raw or None
             else:
                 body[field] = raw
-    body["country_code"] = body.get("country_code", "").upper() or "AU"
+    if "country_code" in body:
+        body["country_code"] = body["country_code"].upper() or "AU"
     if body.get("tfn"):
         body.pop("tfn_status", None)   # entering a TFN marks it provided
-    for field in ("pay_rate", "ordinary_hours_per_week"):
-        if body.get(field) is None:
-            body.pop(field, None)
+    for field in ("pay_rate", "ordinary_hours_per_week", "tax_offsets_annual", "extra_tax_per_pay"):
+        if field in body and body[field] is None:
+            body.pop(field)
     return body
 
 
@@ -296,7 +540,43 @@ def _api_message(payload: dict, fallback: str) -> str:
     return fallback
 
 
+def _number(form, key: str) -> str | None:
+    value = (form.get(key) or "").strip()
+    return value or None
+
+
 def _setup_employee_routes(app) -> None:
+
+    def _back(employee_id: str, tab: str, extra: str = "") -> HTMLResponse:
+        return HTMLResponse("", headers={"HX-Redirect": f"/payroll/employees/{employee_id}?tab={tab}{extra}"})
+
+    def _refused(status: int, payload: dict, fallback: str) -> HTMLResponse:
+        if status == 401:
+            return HTMLResponse("", status_code=401, headers={"HX-Redirect": "/login"})
+        return HTMLResponse("", status_code=status or 502,
+                            headers=toast_header(_api_message(payload, fallback), "error"))
+
+    async def _extra(request: Request, employee_id: str, tab: str) -> dict:
+        """What the tab shows besides the employee's own fields."""
+        base = f"{API}/{employee_id}"
+        if TABS[tab][2]:
+            s1, allocations = await _call(request, "GET", f"{base}/pay-items")
+            s2, items = await _call(request, "GET", "/api/payroll/pay-items")
+            if s1 != 200 or s2 != 200:
+                return {"error": "The pay items could not be loaded, so none are shown."}
+            return {"allocations": allocations.get("items", []), "items": items.get("items", [])}
+        if tab == "leave":
+            status, payload = await _call(request, "GET", f"{base}/leave")
+            return {"leave": payload} if status == 200 else {"error": "Leave balances could not be loaded."}
+        if tab == "standard":
+            status, payload = await _call(request, "GET", f"{base}/standard-pay")
+            return {"standard": payload} if status == 200 else {"error": "Standard pay could not be worked out."}
+        if tab == "history":
+            month = request.query_params.get("month")
+            params = {"month": f"{month}-01"} if month and len(month) == 7 else None
+            status, payload = await _call(request, "GET", f"{base}/pay-history", params=params)
+            return {"history": payload} if status == 200 else {"error": "Pay history could not be loaded."}
+        return {}
 
     @app.get("/payroll/employees/{employee_id}")
     async def employee_page(request: Request, employee_id: str):
@@ -306,26 +586,84 @@ def _setup_employee_routes(app) -> None:
         if status in (403, 404):
             return RedirectResponse("/payroll", status_code=302)
         settings, can_edit = await _context(request)
-        body = (_employee_view(employee, can_edit=can_edit) if status == 200 else
-                Div(flash(EMPLOYEE_ERROR, kind="error"),
-                    empty_state_cta("Could not load the employee", "Retry",
-                                    f"/payroll/employees/{employee_id}")))
+        tab = _tab_of(request)
+        if status == 200:
+            body = _employee_view(employee, tab, can_edit=can_edit,
+                                  extra=await _extra(request, employee_id, tab))
+        else:
+            body = Div(flash(EMPLOYEE_ERROR, kind="error"),
+                       empty_state_cta("Could not load the employee", "Retry",
+                                       f"/payroll/employees/{employee_id}"))
         return await base_shell(body, title="Employee - Celerp", nav_active="payroll_employees",
                                 request=request, company_settings=settings)
 
     @app.post("/payroll/employees/{employee_id}/save")
     async def employee_save(request: Request, employee_id: str):
-        body = _employee_body(await request.form())
+        tab = _tab_of(request)
+        body = _employee_body(await request.form(), tab)
         status, payload = await _call(request, "PATCH", f"{API}/{employee_id}", json=body)
-        if status == 401:
-            return HTMLResponse("", status_code=401, headers={"HX-Redirect": "/login"})
         if status != 200:
             # Not swapped: the form stays as the user typed it, and the toast says why.
-            return HTMLResponse("", status_code=status or 502, headers=toast_header(
-                _api_message(payload, "The employee could not be saved"), "error"))
+            return _refused(status, payload, "The employee could not be saved")
         _settings, can_edit = await _context(request)
-        return HTMLResponse(to_xml(_employee_form(payload, can_edit=can_edit)),
+        return HTMLResponse(to_xml(_employee_form(payload, tab, can_edit=can_edit)),
                             headers=toast_header(f"Saved {payload['name']}", "success"))
+
+    @app.post("/payroll/employees/{employee_id}/items")
+    async def employee_allocate(request: Request, employee_id: str):
+        form = await request.form()
+        body = {"pay_item_id": form.get("pay_item_id") or "",
+                **{k: v for k in ("standard_hours", "standard_amount", "standard_percent")
+                   if (v := _number(form, k)) is not None}}
+        status, payload = await _call(request, "POST", f"{API}/{employee_id}/pay-items", json=body)
+        if status != 201:
+            return _refused(status, payload, "The pay item could not be allocated")
+        return _back(employee_id, _tab_of(request))
+
+    @app.post("/payroll/employees/{employee_id}/items/{allocation_id}")
+    async def employee_allocation_save(request: Request, employee_id: str, allocation_id: str):
+        form = await request.form()
+        body = {k: _number(form, k) or "0" for k in ("standard_hours", "standard_amount", "standard_percent")}
+        status, payload = await _call(request, "PATCH",
+                                      f"{API}/{employee_id}/pay-items/{allocation_id}", json=body)
+        if status != 200:
+            return _refused(status, payload, "The standard pay could not be saved")
+        return _back(employee_id, _tab_of(request))
+
+    @app.post("/payroll/employees/{employee_id}/items/{allocation_id}/remove")
+    async def employee_allocation_remove(request: Request, employee_id: str, allocation_id: str):
+        status, payload = await _call(request, "DELETE",
+                                      f"{API}/{employee_id}/pay-items/{allocation_id}")
+        if status != 200:
+            return _refused(status, payload, "The pay item could not be removed")
+        return _back(employee_id, _tab_of(request))
+
+    @app.post("/payroll/employees/{employee_id}/leave")
+    async def employee_leave(request: Request, employee_id: str):
+        form = await request.form()
+        body = {"leave_type": form.get("leave_type") or "", "kind": form.get("kind") or "adjustment",
+                "hours": _number(form, "hours") or "0", "effective_date": form.get("effective_date") or "",
+                "note": (form.get("note") or "").strip()}
+        status, payload = await _call(request, "POST", f"{API}/{employee_id}/leave-adjustments", json=body)
+        if status != 201:
+            return _refused(status, payload, "The leave balance could not be adjusted")
+        return _back(employee_id, "leave")
+
+    @app.post("/payroll/employees/{employee_id}/history")
+    async def employee_history(request: Request, employee_id: str):
+        form = await request.form()
+        entries, i = [], 0
+        while f"pay_item_id_{i}" in form:
+            entries.append({"pay_item_id": form.get(f"pay_item_id_{i}"),
+                            "hours": _number(form, f"hours_{i}") or "0",
+                            "amount": _number(form, f"amount_{i}") or "0"})
+            i += 1
+        month = form.get("month") or ""
+        status, payload = await _call(request, "PUT", f"{API}/{employee_id}/pay-history",
+                                      json={"month": month, "entries": entries})
+        if status != 200:
+            return _refused(status, payload, "The pay history could not be saved")
+        return _back(employee_id, "history", f"&month={month[:7]}")
 
     @app.post("/payroll/employees/{employee_id}/{verb}")
     async def employee_archive(request: Request, employee_id: str, verb: str):
@@ -333,8 +671,7 @@ def _setup_employee_routes(app) -> None:
             return HTMLResponse("", status_code=404)
         status, payload = await _call(request, "POST", f"{API}/{employee_id}/{verb}")
         if status != 200:
-            return HTMLResponse("", status_code=status or 502, headers=toast_header(
-                _api_message(payload, f"The employee could not be {verb}d"), "error"))
+            return _refused(status, payload, f"The employee could not be {verb}d")
         return HTMLResponse("", headers={"HX-Redirect": f"/payroll/employees/{employee_id}"})
 
 
@@ -350,11 +687,6 @@ RUN_ACTIONS = {  # status: [(action, label, primary)]
 }
 RUNS_ERROR = ("Pay runs could not be loaded, so none are shown below. "
               "That is a connection problem, not an empty list.")
-CATEGORY_OPTIONS = [("gross", "Ordinary pay"), ("overtime", "Overtime"), ("allowance", "Allowance"),
-                    ("bonus", "Bonus or commission"), ("paid_leave", "Paid leave"),
-                    ("deduction", "Deduction (after tax)"),
-                    ("salary_sacrifice_super", "Salary sacrifice to super"),
-                    ("salary_sacrifice_other", "Salary sacrifice, other")]
 
 
 def _badge(status: str) -> Span:
@@ -406,20 +738,27 @@ def _runs_view(items: list[dict], *, error: str | None = None) -> Div:
                page_header("Pay runs"), _new_run_form(), block, Script(ENHANCED_TABLE_JS))
 
 
-def _line_form(run_id: str, slips: list[dict]) -> Form:
+LINE_ITEM_KINDS = ("wage", "deduction", "super", "expense")
+
+
+def _line_form(run_id: str, slips: list[dict], items: list[dict]) -> Form:
     def field(label, *control):
         return Div(Label(label, cls="form-label"), *control, cls="form-group")
+    choices = [i for i in items if i["kind"] in LINE_ITEM_KINDS and not i["archived"]
+               and i["super_type"] != "sg" and i["code"] not in ("BASE_SALARY", "BASE_HOURLY")]
     return Form(
         H3("Add a pay line", cls="section-title"),
         field("Employee", Select(*[Option(s["name"], value=s["id"]) for s in slips],
                                  name="slip_id", cls="form-input", aria_label="Employee")),
-        field("Type", Select(*[Option(label, value=value) for value, label in CATEGORY_OPTIONS],
-                             name="category", cls="form-input", aria_label="Type")),
-        field("Description", Input(type="text", name="name", cls="form-input", maxlength="200")),
-        field("Hours", Input(type="number", name="hours", step="0.01", min="0", cls="form-input")),
-        field("Rate", Input(type="number", name="rate", step="0.0001", min="0", cls="form-input")),
-        field("Amount (leave blank for hours x rate)",
-              Input(type="number", name="amount", step="0.01", min="0", cls="form-input")),
+        field("Pay item", Select(*[Option(f"{i['name']} ({ITEM_KIND_LABEL.get(i['kind'], i['kind'])})",
+                                          value=i["id"]) for i in choices],
+                                 name="pay_item_id", cls="form-input", aria_label="Pay item")),
+        field("Description (optional)", Input(type="text", name="name", cls="form-input", maxlength="200")),
+        field("Hours (hourly items are paid at the employee's rate)",
+              Input(type="number", name="hours", step="0.01", min="0", cls="form-input")),
+        field("Amount (optional)", Input(type="number", name="amount", step="0.01", min="0", cls="form-input")),
+        field("Percent (optional)", Input(type="number", name="percent", step="0.0001", min="0",
+                                          max="100", cls="form-input")),
         Div(Button("Add line", type="submit", cls="btn btn--primary"), cls="form-actions"),
         hx_post=f"/payroll/pay-runs/{run_id}/lines", hx_swap="none", cls="form-card")
 
@@ -460,7 +799,7 @@ def _journal_table(entries: list[dict]) -> Table:
     return Table(head, Tbody(*rows), cls="data-table")
 
 
-def _run_view(run: dict, journal: dict | None) -> Div:
+def _run_view(run: dict, journal: dict | None, items: list[dict] | None = None) -> Div:
     actions = [Button(label, type="button", cls="btn btn--primary" if primary else "btn btn--sm btn--ghost",
                       hx_post=f"/payroll/pay-runs/{run['id']}/{action}", hx_swap="none")
                for action, label, primary in RUN_ACTIONS.get(run["status"], [])]
@@ -489,7 +828,7 @@ def _run_view(run: dict, journal: dict | None) -> Div:
              Div(details, cls="detail-card"),
              Div(H3("Payslips", cls="section-title"), _slips_table(run), cls="section-card")]
     if run["status"] == "draft" and run["payslips"]:
-        parts.append(_line_form(run["id"], run["payslips"]))
+        parts.append(_line_form(run["id"], run["payslips"], items or []))
     if journal:
         parts.append(Div(H3("Ledger journal", cls="section-title"),
                          P(journal["memo"], cls="text-muted"), _journal_table(journal["entries"]),
@@ -545,7 +884,9 @@ def _setup_pay_run_routes(app) -> None:
                        empty_state_cta("Could not load the pay run", "Retry", f"/payroll/pay-runs/{run_id}"))
         else:
             jstatus, journal = await _call(request, "GET", f"{RUNS_API}/{run_id}/journal")
-            body = _run_view(run, journal if jstatus == 200 and run["status"] != "draft" else None)
+            _istatus, items = await _call(request, "GET", "/api/payroll/pay-items")
+            body = _run_view(run, journal if jstatus == 200 and run["status"] != "draft" else None,
+                             items.get("items", []))
         return await base_shell(body, title="Pay run - Celerp", nav_active="payroll_runs",
                                 request=request, company_settings=settings)
 
@@ -553,9 +894,8 @@ def _setup_pay_run_routes(app) -> None:
     async def run_add_line(request: Request, run_id: str):
         form = await request.form()
         slip_id = _form_value(form, "slip_id")
-        body = {"code": (form.get("category") or "gross").upper()[:30],
-                **{k: v for k in ("category", "name", "hours", "rate", "amount")
-                   if (v := _form_value(form, k)) is not None}}
+        body = {k: v for k in ("pay_item_id", "name", "hours", "amount", "percent")
+                if (v := _form_value(form, k)) is not None}
         status, payload = await _call(request, "POST",
                                       f"{RUNS_API}/{run_id}/payslips/{slip_id}/lines", json=body)
         if status != 201:

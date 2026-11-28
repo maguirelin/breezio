@@ -24,21 +24,23 @@ from celerp.db import get_session
 from celerp.services.auth import get_current_company_id, get_current_user
 from celerp.services.permissions import require_permission
 
-from breezio_au_payroll import aba, journal, ledger, payrun, payslip_pdf, vault
+from breezio_au_payroll import aba, balances, defaults, journal, ledger, payrun, payslip_pdf, vault
 from breezio_au_payroll.calc import pay as pay_calc
 from breezio_au_payroll.calc.payg import PERIODS
 from breezio_au_payroll.calc.tables import TableError, load_tables, table_for
 from breezio_au_payroll.models import (
     EMPLOYMENT_BASIS, INCOME_TYPES, MEDICARE, PAY_ITEM_CATEGORIES, RESIDENCY, TFN_STATUS,
-    Employee, PayItem, PayrollSettings, PayRun, Payslip, PayslipLine,
+    LEAVE_TYPES, PAY_ITEM_KINDS, SUPER_TYPES, Employee, EmployeePayItem, LeaveAdjustment,
+    PayHistory, PayItem, PayrollSettings, PayRun, Payslip, PayslipLine,
 )
-from breezio_au_payroll.payrun import PayRunError, profile_of
+from breezio_au_payroll.payrun import PayRunError, age_on, hourly_rate, hours_per_pay, profile_of
 
 router = APIRouter(prefix="/api/payroll", tags=["payroll"],
                    dependencies=[Depends(get_current_user),
                                  require_permission("manage_accounting")])
 
 TABLES = load_tables()
+LOCKED_STATUSES = payrun.LOCKED
 
 
 # ── validation helpers ────────────────────────────────────────────────────────
@@ -101,6 +103,16 @@ def serialize_employee(e: Employee) -> dict:
         "super_member_number": e.super_member_number, "bank_bsb": e.bank_bsb,
         "bank_account_masked": f"***{e.bank_account_last3}" if e.bank_account_last3 else "",
         "bank_account_name": e.bank_account_name,
+        "gender": e.gender, "employment_category": e.employment_category,
+        "payslip_delivery": e.payslip_delivery, "payslip_email": e.payslip_email,
+        "wage_gl_account": e.wage_gl_account,
+        "withholding_variation_rate": (float(e.withholding_variation_rate)
+                                       if e.withholding_variation_rate is not None else None),
+        "tax_offsets_annual": float(e.tax_offsets_annual or 0),
+        "extra_tax_per_pay": float(e.extra_tax_per_pay or 0),
+        "hourly_rate": float(hourly_rate(e)),
+        "hours_per_pay": float(hours_per_pay(e, e.pay_frequency)) if e.pay_frequency in PERIODS else 0.0,
+        "age": age_on(e.date_of_birth, date.today()),
         "archived": e.archived_at is not None,
     }
 
@@ -125,7 +137,12 @@ def serialize_settings(s: PayrollSettings | None) -> dict:
 def serialize_pay_item(p: PayItem) -> dict:
     return {"id": str(p.id), "code": p.code, "name": p.name, "category": p.category,
             "stp_subtype": p.stp_subtype, "taxable": p.taxable, "is_ote": p.is_ote,
-            "gl_account": p.gl_account, "archived": p.archived_at is not None}
+            "gl_account": p.gl_account, "kind": p.kind, "wage_basis": p.wage_basis,
+            "rate_multiplier": float(p.rate_multiplier or 1), "leave_type": p.leave_type,
+            "super_type": p.super_type, "calc_method": p.calc_method,
+            "default_amount": float(p.default_amount or 0),
+            "default_percent": float(p.default_percent or 0),
+            "liability_account": p.liability_account, "archived": p.archived_at is not None}
 
 
 # ── payloads ──────────────────────────────────────────────────────────────────
@@ -174,6 +191,14 @@ class EmployeeIn(BaseModel):
     bank_bsb: str | None = Field(default=None, pattern=r"^(\d{3}-?\d{3})?$")
     bank_account: str | None = None              # write-only
     bank_account_name: str | None = Field(default=None, max_length=32)
+    gender: str | None = Field(default=None, pattern=r"^[MFX]?$")
+    employment_category: str | None = None
+    payslip_delivery: str | None = None
+    payslip_email: str | None = Field(default=None, max_length=200)
+    wage_gl_account: str | None = Field(default=None, max_length=30)
+    withholding_variation_rate: Decimal | None = Field(default=None, ge=0, le=100)
+    tax_offsets_annual: Decimal | None = Field(default=None, ge=0)
+    extra_tax_per_pay: Decimal | None = Field(default=None, ge=0)
 
 
 class PayItemIn(BaseModel):
@@ -184,6 +209,41 @@ class PayItemIn(BaseModel):
     taxable: bool = True
     is_ote: bool = True
     gl_account: str = Field(default="", max_length=30)
+    kind: str = "wage"
+    wage_basis: str = "hourly"
+    rate_multiplier: Decimal = Field(default=Decimal("1"), gt=0, le=10)
+    leave_type: str = ""
+    super_type: str = ""
+    calc_method: str = "fixed"
+    default_amount: Decimal = Field(default=Decimal("0"), ge=0)
+    default_percent: Decimal = Field(default=Decimal("0"), ge=0, le=100)
+    liability_account: str = Field(default="", max_length=30)
+
+
+class AllocationIn(BaseModel):
+    pay_item_id: str | None = None
+    standard_hours: Decimal | None = Field(default=None, ge=0)
+    standard_amount: Decimal | None = Field(default=None, ge=0)
+    standard_percent: Decimal | None = Field(default=None, ge=0, le=100)
+
+
+class LeaveAdjustmentIn(BaseModel):
+    leave_type: str
+    hours: Decimal                    # positive adds, negative takes away
+    effective_date: date
+    kind: str = "adjustment"          # adjustment | carry_over
+    note: str = Field(default="", max_length=200)
+
+
+class HistoryEntryIn(BaseModel):
+    pay_item_id: str
+    hours: Decimal = Field(default=Decimal("0"), ge=0)
+    amount: Decimal = Field(default=Decimal("0"))
+
+
+class HistoryIn(BaseModel):
+    month: date
+    entries: list[HistoryEntryIn]
 
 
 class PreviewLineIn(BaseModel):
@@ -203,6 +263,17 @@ class PreviewIn(BaseModel):
     # Qualifying earnings already paid in the cap period: this quarter for pay
     # dates to 30 June 2026, this financial year from 1 July 2026.
     ote_to_date: Decimal = Field(default=Decimal("0"), ge=0)
+
+
+def _check_pay_item(data: dict) -> None:
+    _choice(data.get("category"), PAY_ITEM_CATEGORIES, "category")
+    _choice(data.get("kind"), PAY_ITEM_KINDS, "kind")
+    _choice(data.get("wage_basis"), {"salary": 1, "hourly": 1}, "wage_basis")
+    _choice(data.get("calc_method"), {"fixed": 1, "percent": 1}, "calc_method")
+    if data.get("leave_type"):
+        _choice(data["leave_type"], LEAVE_TYPES, "leave_type")
+    if data.get("super_type"):
+        _choice(data["super_type"], SUPER_TYPES, "super_type")
 
 
 # ── lookups ───────────────────────────────────────────────────────────────────
@@ -231,6 +302,10 @@ async def _apply_employee(session: AsyncSession, company_id, e: Employee, body: 
         _choice(data["pay_frequency"], dict.fromkeys(PERIODS), "pay_frequency")
     if "rate_unit" in data:
         _choice(data["rate_unit"], {"hour": 1, "annual": 1}, "rate_unit")
+    _choice(data.get("employment_category"), {"permanent": 1, "temporary": 1}, "employment_category")
+    _choice(data.get("payslip_delivery"), {"email": 1, "print": 1, "none": 1}, "payslip_delivery")
+    if data.get("payslip_delivery") == "email" and "payslip_email" in data and not data["payslip_email"]:
+        data["payslip_email"] = data.get("email") or e.email or ""
     if data.get("super_fund_abn") and not valid_abn(data["super_fund_abn"]):
         raise HTTPException(422, "super_fund_abn is not a valid ABN")
     tfn = data.pop("tfn", None)
@@ -322,6 +397,8 @@ async def create_employee(body: EmployeeIn, company_id=Depends(get_current_compa
     e = Employee(company_id=company_id, first_name="", last_name="")
     session.add(e)
     await _apply_employee(session, company_id, e, body)
+    await session.flush()
+    await defaults.allocate_defaults(session, company_id, e)
     await session.commit()
     return serialize_employee(e)
 
@@ -363,6 +440,8 @@ async def restore_employee(employee_id: str, company_id=Depends(get_current_comp
 @router.get("/pay-items")
 async def list_pay_items(company_id=Depends(get_current_company_id),
                          session: AsyncSession = Depends(get_session)):
+    await defaults.ensure_default_items(session, company_id)
+    await session.commit()
     rows = (await session.execute(select(PayItem).where(
         PayItem.company_id == company_id, PayItem.archived_at.is_(None)).order_by(PayItem.code))).scalars()
     items = [serialize_pay_item(p) for p in rows]
@@ -372,7 +451,7 @@ async def list_pay_items(company_id=Depends(get_current_company_id),
 @router.post("/pay-items", status_code=201)
 async def create_pay_item(body: PayItemIn, company_id=Depends(get_current_company_id),
                           session: AsyncSession = Depends(get_session)):
-    _choice(body.category, PAY_ITEM_CATEGORIES, "category")
+    _check_pay_item(body.model_dump())
     exists = (await session.execute(select(PayItem.id).where(
         PayItem.company_id == company_id, PayItem.code == body.code))).first()
     if exists:
@@ -405,6 +484,239 @@ async def preview_pay(body: PreviewIn, company_id=Depends(get_current_company_id
     return serialize_result(result)
 
 
+# ── pay item settings ─────────────────────────────────────────────────────────
+
+async def _pay_item(session: AsyncSession, company_id, item_id: str) -> PayItem:
+    try:
+        iid = uuid.UUID(str(item_id))
+    except (ValueError, TypeError):
+        raise HTTPException(404, "Pay item not found") from None
+    item = (await session.execute(select(PayItem).where(
+        PayItem.id == iid, PayItem.company_id == company_id))).scalar_one_or_none()
+    if item is None:
+        raise HTTPException(404, "Pay item not found")
+    return item
+
+
+@router.patch("/pay-items/{item_id}")
+async def patch_pay_item(item_id: str, body: dict, company_id=Depends(get_current_company_id),
+                         session: AsyncSession = Depends(get_session)):
+    item = await _pay_item(session, company_id, item_id)
+    allowed = set(PayItemIn.model_fields) - {"code"}
+    unknown = set(body) - allowed
+    if unknown:
+        raise HTTPException(422, f"Unknown fields: {', '.join(sorted(unknown))}")
+    data = PayItemIn(**{**serialize_pay_item(item), **body}).model_dump()
+    _check_pay_item(data)
+    for key in body:
+        setattr(item, key, data[key])
+    await session.commit()
+    return serialize_pay_item(item)
+
+
+@router.post("/pay-items/{item_id}/archive")
+async def archive_pay_item(item_id: str, company_id=Depends(get_current_company_id),
+                           session: AsyncSession = Depends(get_session)):
+    item = await _pay_item(session, company_id, item_id)
+    if item.code in (defaults.BASE_SALARY, defaults.BASE_HOURLY):
+        raise HTTPException(409, "Base pay items are every employee's base pay and cannot be archived")
+    item.archived_at = item.archived_at or datetime.now(timezone.utc)
+    await session.commit()
+    return serialize_pay_item(item)
+
+
+# ── an employee's pay items (allocation and standard pay) ─────────────────────
+
+def serialize_allocation(a: EmployeePayItem, item: PayItem) -> dict:
+    return {"id": str(a.id), "pay_item": serialize_pay_item(item),
+            "standard_hours": float(a.standard_hours or 0),
+            "standard_amount": float(a.standard_amount or 0),
+            "standard_percent": float(a.standard_percent or 0)}
+
+
+async def _allocations(session: AsyncSession, employee: Employee) -> list[dict]:
+    rows = (await session.execute(
+        select(EmployeePayItem, PayItem).join(PayItem, PayItem.id == EmployeePayItem.pay_item_id)
+        .where(EmployeePayItem.employee_id == employee.id)
+        .order_by(EmployeePayItem.position))).all()
+    return [serialize_allocation(a, item) for a, item in rows]
+
+
+@router.get("/employees/{employee_id}/pay-items")
+async def list_employee_items(employee_id: str, company_id=Depends(get_current_company_id),
+                              session: AsyncSession = Depends(get_session)):
+    e = await _employee(session, company_id, employee_id)
+    items = await _allocations(session, e)
+    return {"items": items, "total": len(items)}
+
+
+@router.post("/employees/{employee_id}/pay-items", status_code=201)
+async def allocate_item(employee_id: str, body: AllocationIn,
+                        company_id=Depends(get_current_company_id),
+                        session: AsyncSession = Depends(get_session)):
+    e = await _employee(session, company_id, employee_id)
+    item = await _pay_item(session, company_id, body.pay_item_id or "")
+    exists = (await session.execute(select(EmployeePayItem.id).where(
+        EmployeePayItem.employee_id == e.id, EmployeePayItem.pay_item_id == item.id))).first()
+    if exists:
+        raise HTTPException(409, f"{item.name} is already allocated to {e.display_name}")
+    count = len(await _allocations(session, e))
+    session.add(EmployeePayItem(
+        company_id=company_id, employee_id=e.id, pay_item_id=item.id, position=count,
+        standard_hours=body.standard_hours or 0, standard_amount=body.standard_amount or 0,
+        standard_percent=body.standard_percent or 0))
+    await session.commit()
+    items = await _allocations(session, e)
+    return {"items": items, "total": len(items)}
+
+
+async def _allocation(session: AsyncSession, e: Employee, allocation_id: str) -> EmployeePayItem:
+    try:
+        aid = uuid.UUID(str(allocation_id))
+    except (ValueError, TypeError):
+        raise HTTPException(404, "Allocated pay item not found") from None
+    a = (await session.execute(select(EmployeePayItem).where(
+        EmployeePayItem.id == aid, EmployeePayItem.employee_id == e.id))).scalar_one_or_none()
+    if a is None:
+        raise HTTPException(404, "Allocated pay item not found")
+    return a
+
+
+@router.patch("/employees/{employee_id}/pay-items/{allocation_id}")
+async def update_allocation(employee_id: str, allocation_id: str, body: AllocationIn,
+                            company_id=Depends(get_current_company_id),
+                            session: AsyncSession = Depends(get_session)):
+    e = await _employee(session, company_id, employee_id)
+    a = await _allocation(session, e, allocation_id)
+    data = body.model_dump(exclude_unset=True, exclude={"pay_item_id"})
+    for key, value in data.items():
+        setattr(a, key, value or 0)
+    await session.commit()
+    items = await _allocations(session, e)
+    return {"items": items, "total": len(items)}
+
+
+@router.delete("/employees/{employee_id}/pay-items/{allocation_id}")
+async def remove_allocation(employee_id: str, allocation_id: str,
+                            company_id=Depends(get_current_company_id),
+                            session: AsyncSession = Depends(get_session)):
+    e = await _employee(session, company_id, employee_id)
+    a = await _allocation(session, e, allocation_id)
+    await session.delete(a)
+    await session.commit()
+    items = await _allocations(session, e)
+    return {"items": items, "total": len(items)}
+
+
+@router.get("/employees/{employee_id}/standard-pay")
+async def standard_pay(employee_id: str, payment_date: date | None = None,
+                       company_id=Depends(get_current_company_id),
+                       session: AsyncSession = Depends(get_session)):
+    """The employee's standard pay for one period, calculated, without saving."""
+    e = await _employee(session, company_id, employee_id)
+    paid = payment_date or date.today()
+    lines = await payrun.standard_lines(session, company_id, e, e.pay_frequency)
+    try:
+        table = table_for(paid, TABLES, require_verified=False)
+        result = pay_calc.calculate(
+            [pay_calc.PayLine(l["code"], l["category"], Decimal(l["amount"]), l["taxable"],
+                              l["is_ote"], Decimal(l["hours"]), kind=l["kind"],
+                              leave_type=l["leave_type"], super_type=l["super_type"],
+                              percent=Decimal(l["percent"])) for l in lines],
+            period=e.pay_frequency, profile=profile_of(e), employment_basis=e.employment_basis,
+            table=table, age=age_on(e.date_of_birth, paid))
+    except (TableError, ValueError) as exc:
+        return {"lines": [_plain_line(l) for l in lines], "result": None, "error": str(exc)}
+    worked = {i: w.amount for i, w in enumerate(result.lines)}
+    return {"lines": [{**_plain_line(l), "amount": _d(worked.get(i, l["amount"]))}
+                      for i, l in enumerate(lines)],
+            "result": serialize_result(result), "error": ""}
+
+
+def _plain_line(l: dict) -> dict:
+    return {"code": l["code"], "name": l["name"], "kind": l["kind"], "category": l["category"],
+            "hours": _hours(l["hours"]), "rate": _hours(l["rate"]), "amount": _d(l["amount"]),
+            "percent": _hours(l["percent"])}
+
+
+# ── leave ─────────────────────────────────────────────────────────────────────
+
+@router.get("/employees/{employee_id}/leave")
+async def leave(employee_id: str, as_of: date | None = None,
+                company_id=Depends(get_current_company_id),
+                session: AsyncSession = Depends(get_session)):
+    e = await _employee(session, company_id, employee_id)
+    on = as_of or date.today()
+    found = await balances.leave_balances(session, e.id, on)
+    adjustments = list((await session.execute(
+        select(LeaveAdjustment).where(LeaveAdjustment.employee_id == e.id)
+        .order_by(LeaveAdjustment.effective_date.desc()))).scalars())
+    return {"as_of": on.isoformat(),
+            "balances": [{"leave_type": k, "name": LEAVE_TYPES[k],
+                          **{f: str(v) for f, v in found[k].items()}} for k in found],
+            "adjustments": [{"id": str(a.id), "leave_type": a.leave_type, "kind": a.kind,
+                             "hours": str(a.hours), "effective_date": a.effective_date.isoformat(),
+                             "note": a.note} for a in adjustments]}
+
+
+@router.post("/employees/{employee_id}/leave-adjustments", status_code=201)
+async def adjust_leave(employee_id: str, body: LeaveAdjustmentIn,
+                       company_id=Depends(get_current_company_id),
+                       session: AsyncSession = Depends(get_session)):
+    e = await _employee(session, company_id, employee_id)
+    _choice(body.leave_type, {"annual": 1, "personal": 1}, "leave_type")
+    _choice(body.kind, {"adjustment": 1, "carry_over": 1}, "kind")
+    if body.hours == 0:
+        raise HTTPException(422, "Enter the hours to add (positive) or take away (negative)")
+    session.add(LeaveAdjustment(company_id=company_id, employee_id=e.id, **body.model_dump()))
+    await session.commit()
+    return await leave(employee_id, None, company_id, session)
+
+
+# ── pay history (opening year-to-date) ────────────────────────────────────────
+
+@router.get("/employees/{employee_id}/pay-history")
+async def pay_history(employee_id: str, month: date | None = None,
+                      company_id=Depends(get_current_company_id),
+                      session: AsyncSession = Depends(get_session)):
+    e = await _employee(session, company_id, employee_id)
+    m = (month or date.today()).replace(day=1)
+    rows = {r.pay_item_id: r for r in (await session.execute(select(PayHistory).where(
+        PayHistory.employee_id == e.id, PayHistory.month == m))).scalars()}
+    allocated = await _allocations(session, e)
+    entries = [{"pay_item": a["pay_item"],
+                "hours": str(rows[uuid.UUID(a["pay_item"]["id"])].hours)
+                if uuid.UUID(a["pay_item"]["id"]) in rows else "0",
+                "amount": _d(rows[uuid.UUID(a["pay_item"]["id"])].amount)
+                if uuid.UUID(a["pay_item"]["id"]) in rows else "0.00"} for a in allocated]
+    ytd = await balances.year_to_date(session, e.id, date(payrun.fy_start(m).year + 1, 6, 30))
+    return {"month": m.isoformat(), "entries": entries,
+            "year_to_date": {k: _d(v) for k, v in ytd.items()}}
+
+
+@router.put("/employees/{employee_id}/pay-history")
+async def save_pay_history(employee_id: str, body: HistoryIn,
+                           company_id=Depends(get_current_company_id),
+                           session: AsyncSession = Depends(get_session)):
+    e = await _employee(session, company_id, employee_id)
+    m = body.month.replace(day=1)
+    for entry in body.entries:
+        item = await _pay_item(session, company_id, entry.pay_item_id)
+        row = (await session.execute(select(PayHistory).where(
+            PayHistory.employee_id == e.id, PayHistory.pay_item_id == item.id,
+            PayHistory.month == m))).scalar_one_or_none()
+        if not entry.amount and not entry.hours:
+            if row is not None:
+                await session.delete(row)
+            continue
+        if row is None:
+            row = PayHistory(company_id=company_id, employee_id=e.id, pay_item_id=item.id, month=m)
+            session.add(row)
+        row.hours, row.amount = entry.hours, entry.amount
+    await session.commit()
+    return await pay_history(employee_id, m, company_id, session)
+
+
 # ── pay runs ──────────────────────────────────────────────────────────────────
 
 class PayRunIn(BaseModel):
@@ -416,12 +728,14 @@ class PayRunIn(BaseModel):
 
 
 class LineIn(BaseModel):
+    pay_item_id: str | None = None   # build the line from a pay item (its rules and accounts)
     code: str = Field(default="ADJ", min_length=1, max_length=30)
     name: str = Field(default="", max_length=200)
     category: str = "gross"
     hours: Decimal = Field(default=Decimal("0"), ge=0)
     rate: Decimal = Field(default=Decimal("0"), ge=0)
     amount: Decimal | None = Field(default=None, ge=0)
+    percent: Decimal | None = Field(default=None, ge=0, le=100)
     taxable: bool = True
     is_ote: bool = True
     gl_account: str = Field(default="", max_length=30)
@@ -438,10 +752,15 @@ def _hours(value) -> str:
 def serialize_line(l: PayslipLine) -> dict:
     return {"id": str(l.id), "code": l.code, "name": l.name, "category": l.category,
             "hours": str(Decimal(l.hours or 0).normalize()), "rate": str(Decimal(l.rate or 0).normalize()),
-            "amount": _d(l.amount), "taxable": l.taxable, "is_ote": l.is_ote, "gl_account": l.gl_account}
+            "amount": _d(l.amount), "taxable": l.taxable, "is_ote": l.is_ote, "gl_account": l.gl_account,
+            "kind": l.kind, "leave_type": l.leave_type, "super_type": l.super_type,
+            "percent": str(Decimal(l.percent or 0).normalize()),
+            "liability_account": l.liability_account, "auto": l.auto,
+            "pay_item_id": str(l.pay_item_id) if l.pay_item_id else None}
 
 
-SLIP_MONEY = ("gross", "taxable_gross", "payg", "deductions", "salary_sacrifice_super",
+SLIP_MONEY = ("employer_super_extra", "employer_expenses",
+              "gross", "taxable_gross", "payg", "deductions", "salary_sacrifice_super",
               "salary_sacrifice_other", "net", "ote", "super_guarantee")
 
 
@@ -450,7 +769,8 @@ def _slip_money(slip: Payslip) -> dict:
     return {"gross": slip.gross, "taxable_gross": slip.taxable_gross, "payg": slip.payg,
             "deductions": slip.deductions, "salary_sacrifice_super": slip.salary_sacrifice_super,
             "salary_sacrifice_other": slip.salary_sacrifice_other, "net": slip.net, "ote": slip.ote,
-            "super_guarantee": slip.super_guarantee}
+            "super_guarantee": slip.super_guarantee, "employer_super_extra": slip.employer_super_extra,
+            "employer_expenses": slip.employer_expenses}
 
 
 def serialize_slip(slip: Payslip, lines: list[PayslipLine] | None = None) -> dict:
@@ -458,6 +778,8 @@ def serialize_slip(slip: Payslip, lines: list[PayslipLine] | None = None) -> dic
            "snapshot": slip.snapshot, "error": slip.error, "warnings": slip.warnings or [],
            "annual_leave_hours": _hours(slip.annual_leave_hours),
            "personal_leave_hours": _hours(slip.personal_leave_hours),
+           "annual_leave_taken": _hours(slip.annual_leave_taken),
+           "personal_leave_taken": _hours(slip.personal_leave_taken),
            **{f: _d(v) for f, v in _slip_money(slip).items()}}
     if lines is not None:
         out["lines"] = [serialize_line(l) for l in lines]
@@ -550,12 +872,28 @@ async def add_line(run_id: str, slip_id: str, body: LineIn, company_id=Depends(g
     run = await _run(session, company_id, run_id)
     _draft_only(run)
     slip = await _slip(session, run, slip_id)
-    _choice(body.category, PAY_ITEM_CATEGORIES, "category")
-    data = body.model_dump()
-    if data["amount"] is None:
-        data["amount"] = (body.hours * body.rate).quantize(Decimal("0.01"))
     position = len(await payrun.lines_of(session, slip))
-    session.add(PayslipLine(company_id=company_id, payslip_id=slip.id, position=position, **data))
+    if body.pay_item_id:
+        item = await _pay_item(session, company_id, body.pay_item_id)
+        if item.kind == "tax" or item.super_type == "sg":
+            raise HTTPException(422, f"{item.name} is worked out automatically")
+        employee = await session.get(Employee, slip.employee_id)
+        data = payrun.line_from_item(item, employee, run.period, hours=body.hours,
+                                     amount=body.amount or 0, percent=body.percent or 0,
+                                     position=position)
+        if body.name:
+            data["name"] = body.name
+        if item.kind == "wage" and employee.wage_gl_account and not data["gl_account"]:
+            data["gl_account"] = employee.wage_gl_account
+    else:
+        _choice(body.category, PAY_ITEM_CATEGORIES, "category")
+        data = body.model_dump(exclude={"pay_item_id"})
+        data["percent"] = data["percent"] or 0
+        if data["amount"] is None:
+            data["amount"] = (body.hours * body.rate).quantize(Decimal("0.01"))
+        data["kind"] = "deduction" if body.category == "deduction" else "wage"
+        data["position"] = position
+    session.add(PayslipLine(company_id=company_id, payslip_id=slip.id, **data))
     await session.flush()
     await payrun.recalculate(session, run, slip, TABLES, require_verified=False)
     await session.commit()
@@ -572,7 +910,7 @@ async def edit_line(run_id: str, slip_id: str, line_id: str, body: LineIn,
     line = next((l for l in await payrun.lines_of(session, slip) if str(l.id) == line_id), None)
     if line is None:
         raise HTTPException(404, "Line not found")
-    data = body.model_dump(exclude_unset=True)
+    data = body.model_dump(exclude_unset=True, exclude={"pay_item_id"})
     if "category" in data:
         _choice(data["category"], PAY_ITEM_CATEGORIES, "category")
     if data.get("amount") is None and ("hours" in data or "rate" in data):
@@ -631,8 +969,11 @@ async def _journal_inputs(session: AsyncSession, run: PayRun) -> list[dict]:
     out = []
     for slip in await payrun.payslips_of(session, run):
         lines = await payrun.lines_of(session, slip)
-        out.append({"lines": [{"category": l.category, "amount": Decimal(l.amount),
-                               "gl_account": l.gl_account} for l in lines],
+        employee = await session.get(Employee, slip.employee_id)
+        out.append({"lines": [{"category": l.category, "amount": Decimal(l.amount or 0),
+                               "gl_account": l.gl_account, "kind": l.kind or "wage",
+                               "liability_account": l.liability_account} for l in lines],
+                    "wage_account": employee.wage_gl_account if employee else "",
                     **{f: Decimal(v or 0) for f, v in _slip_money(slip).items()}})
     return out
 
@@ -668,9 +1009,10 @@ async def post_pay_run(run_id: str, request: Request, company_id=Depends(get_cur
     codes = journal.account_codes(settings.gl_accounts if settings else None)
     inputs = await _journal_inputs(session, run)
     postings = journal.pay_run_postings(inputs, codes)
-    line_accounts = {l["gl_account"] for slip in inputs for l in slip["lines"] if l["gl_account"]}
+    used = {p.account for p in postings}
+    used_codes = {purpose: code for purpose, code in codes.items() if code in used}
     try:
-        await ledger.prepare_accounts(request, codes, line_accounts)
+        await ledger.prepare_accounts(request, used_codes, used - set(used_codes.values()))
         run.journal_id = await ledger.post_journal(
             request, date=run.payment_date.isoformat(), memo=_memo(run),
             token=f"aupay:payrun:{run.id}", postings=postings)
@@ -739,9 +1081,15 @@ async def payslip_pdf_route(run_id: str, slip_id: str, company_id=Depends(get_cu
         raise HTTPException(409, "Payslips are issued once the pay run is finalised")
     slip = await _slip(session, run, slip_id)
     body = serialize_run(run, [slip])
+    ytd = await balances.year_to_date(session, slip.employee_id, run.payment_date)
+    if run.status not in LOCKED_STATUSES:
+        ytd = {k: v + Decimal(_slip_money(slip).get(k) or 0) for k, v in ytd.items()}
+    leave_now = await balances.leave_balances(session, slip.employee_id, run.payment_date)
     pdf = payslip_pdf.render(payer=serialize_settings(await _settings(session, company_id)),
                              run=body, slip=serialize_slip(slip),
-                             lines=[serialize_line(l) for l in await payrun.lines_of(session, slip)])
+                             lines=[serialize_line(l) for l in await payrun.lines_of(session, slip)],
+                             ytd={k: _d(v) for k, v in ytd.items()},
+                             leave_balances={k: str(v["total"]) for k, v in leave_now.items()})
     name = f"payslip-{run.payment_date.isoformat()}-{slip.snapshot.get('name', 'employee')}.pdf"
     safe = re.sub(r"[^A-Za-z0-9._-]", "-", name)
     return Response(pdf, media_type="application/pdf",

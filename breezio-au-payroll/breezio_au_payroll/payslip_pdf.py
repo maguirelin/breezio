@@ -38,7 +38,8 @@ def _grid(rows, widths) -> Table:
     return t
 
 
-def render(*, payer: dict, run: dict, slip: dict, lines: list[dict]) -> bytes:
+def render(*, payer: dict, run: dict, slip: dict, lines: list[dict], ytd: dict | None = None,
+           leave_balances: dict | None = None) -> bytes:
     styles = getSampleStyleSheet()
     snap = slip["snapshot"]
     buf = io.BytesIO()
@@ -56,7 +57,9 @@ def render(*, payer: dict, run: dict, slip: dict, lines: list[dict]) -> bytes:
                ["Classification", snap.get("classification") or "-"]], [55 * mm, 110 * mm]),
         Spacer(1, 5 * mm),
     ]
-    earnings = [l for l in lines if l["category"] not in CATEGORY_LABELS]
+    lines = [l for l in lines if l.get("kind", "wage") != "expense"]   # the employer's own costs
+    earnings = [l for l in lines if l["category"] not in CATEGORY_LABELS
+                and l.get("kind", "wage") in ("wage", "")]
     rows = [["Earnings", "Hours", "Rate", "Amount"]]
     rows += [[l["name"] or l["code"], f"{Decimal(l['hours'] or 0):.2f}" if Decimal(l["hours"] or 0) else "",
               _money(l["rate"]) if Decimal(l["rate"] or 0) else "", _money(l["amount"])] for l in earnings]
@@ -65,7 +68,8 @@ def render(*, payer: dict, run: dict, slip: dict, lines: list[dict]) -> bytes:
 
     rows = [["Deductions", "", "", "Amount"], ["PAYG tax withheld", "", "", _money(slip["payg"])]]
     rows += [[f"{CATEGORY_LABELS[l['category']]}: {l['name'] or l['code']}", "", "", _money(l["amount"])]
-             for l in lines if l["category"] in CATEGORY_LABELS]
+             for l in lines if l["category"] in CATEGORY_LABELS
+             or l.get("kind") == "deduction" and l["category"] not in CATEGORY_LABELS]
     rows.append(["Net pay", "", "", _money(slip["net"])])
     story += [_grid(rows, [75 * mm, 25 * mm, 30 * mm, 35 * mm]), Spacer(1, 5 * mm)]
 
@@ -75,7 +79,15 @@ def render(*, payer: dict, run: dict, slip: dict, lines: list[dict]) -> bytes:
         ["Superannuation", "", "", "Amount"],
         [f"Super guarantee to fund {fund}" + (f", member {member}" if member else ""), "", "",
          _money(slip["super_guarantee"])],
+        *([["Employer additional super", "", "", _money(slip["employer_super_extra"])]]
+          if Decimal(slip.get("employer_super_extra") or 0) else []),
     ], [75 * mm, 25 * mm, 30 * mm, 35 * mm]), Spacer(1, 5 * mm)]
+    if ytd:
+        story += [_grid([["Year to date", "", "", "Amount"],
+                         ["Gross pay", "", "", _money(ytd.get("gross"))],
+                         ["PAYG tax withheld", "", "", _money(ytd.get("payg"))],
+                         ["Super guarantee", "", "", _money(ytd.get("super_guarantee"))]],
+                        [75 * mm, 25 * mm, 30 * mm, 35 * mm]), Spacer(1, 5 * mm)]
 
     account = snap.get("bank_account_last3")
     story += [_grid([
@@ -83,6 +95,9 @@ def render(*, payer: dict, run: dict, slip: dict, lines: list[dict]) -> bytes:
         ["Account", f"BSB {snap.get('bank_bsb') or '-'}, account ending {account}" if account else "-"],
         ["Leave accrued this pay", f"Annual {Decimal(slip['annual_leave_hours'] or 0):.2f} h, "
                                    f"personal {Decimal(slip['personal_leave_hours'] or 0):.2f} h"],
+        *([["Leave balance", f"Annual {Decimal(leave_balances.get('annual') or 0):.2f} h, "
+                             f"personal {Decimal(leave_balances.get('personal') or 0):.2f} h"]]
+          if leave_balances else []),
     ], [55 * mm, 110 * mm])]
     doc.build(story)
     return buf.getvalue()
