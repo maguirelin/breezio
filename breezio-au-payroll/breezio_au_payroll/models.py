@@ -72,6 +72,15 @@ class PayrollSettings(Base):
     bms_id: Mapped[str] = mapped_column(sa.String(200), nullable=False, server_default="")
     default_pay_frequency: Mapped[str] = mapped_column(
         sa.String(12), nullable=False, server_default="fortnightly")
+    # The payer's bank account the ABA file debits (added in 0.2.0, see
+    # migrations/aupay_001_settings_bank.py). The company's own account, so it is
+    # stored as entered, not in the vault.
+    aba_bank_code: Mapped[str] = mapped_column(sa.String(3), nullable=False, server_default="")
+    aba_user_name: Mapped[str] = mapped_column(sa.String(26), nullable=False, server_default="")
+    aba_user_id: Mapped[str] = mapped_column(sa.String(6), nullable=False, server_default="")
+    aba_bsb: Mapped[str] = mapped_column(sa.String(7), nullable=False, server_default="")
+    aba_account_number: Mapped[str] = mapped_column(sa.String(9), nullable=False, server_default="")
+    aba_account_name: Mapped[str] = mapped_column(sa.String(32), nullable=False, server_default="")
     # The GL accounts each payroll amount posts to, as {"wages": "6100", ...}.
     gl_accounts: Mapped[dict] = mapped_column(sa.JSON(), nullable=False, default=dict)
     updated_at: Mapped[datetime] = mapped_column(
@@ -161,3 +170,85 @@ class CompanyKey(Base):
     company_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("companies.id"), primary_key=True)
     wrapped_key: Mapped[bytes] = mapped_column(sa.LargeBinary(), nullable=False)
     created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False, default=_now)
+
+
+# ── pay runs ──────────────────────────────────────────────────────────────────
+
+# draft: lines can change and every payslip is recalculated on each change.
+# finalised: calculated with a verified tax table and locked; never edited again.
+# posted: its journal is in the general ledger. paid: net pay has gone out.
+# discarded: a draft that was abandoned (kept, never deleted).
+PAY_RUN_STATUSES = ("draft", "finalised", "posted", "paid", "discarded")
+
+
+class PayRun(Base):
+    __tablename__ = "aupay_pay_run"
+
+    id: Mapped[uuid.UUID] = _id_column()
+    company_id: Mapped[uuid.UUID] = _company_column()
+    period: Mapped[str] = mapped_column(sa.String(12), nullable=False)
+    period_start: Mapped[date] = mapped_column(sa.Date(), nullable=False)
+    period_end: Mapped[date] = mapped_column(sa.Date(), nullable=False)
+    payment_date: Mapped[date] = mapped_column(sa.Date(), nullable=False)
+    status: Mapped[str] = mapped_column(sa.String(10), nullable=False, server_default="draft")
+    table_year: Mapped[str] = mapped_column(sa.String(10), nullable=False, server_default="")
+    table_status: Mapped[str] = mapped_column(sa.String(12), nullable=False, server_default="")
+    journal_id: Mapped[str] = mapped_column(sa.String(200), nullable=False, server_default="")
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False, default=_now)
+    finalised_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    posted_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (sa.Index("ix_aupay_pay_run_date", "company_id", "payment_date"),)
+
+
+class Payslip(Base):
+    """One employee in one pay run. The employee's details as they were when the
+    run was finalised are kept in `snapshot`, so a later edit to the employee
+    never changes a finalised payslip."""
+
+    __tablename__ = "aupay_payslip"
+
+    id: Mapped[uuid.UUID] = _id_column()
+    company_id: Mapped[uuid.UUID] = _company_column()
+    pay_run_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("aupay_pay_run.id", ondelete="CASCADE"), nullable=False)
+    employee_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("aupay_employee.id"), nullable=False)
+    snapshot: Mapped[dict] = mapped_column(sa.JSON(), nullable=False, default=dict)
+    gross: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    taxable_gross: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    payg: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    deductions: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    salary_sacrifice_super: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    salary_sacrifice_other: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    net: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    ote: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    super_guarantee: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    annual_leave_hours: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False, server_default="0")
+    personal_leave_hours: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False, server_default="0")
+    error: Mapped[str] = mapped_column(sa.Text(), nullable=False, server_default="")
+    warnings: Mapped[list] = mapped_column(sa.JSON(), nullable=False, default=list)
+
+    __table_args__ = (
+        sa.UniqueConstraint("pay_run_id", "employee_id", name="uq_aupay_payslip_employee"),
+        sa.Index("ix_aupay_payslip_employee", "company_id", "employee_id"),
+    )
+
+
+class PayslipLine(Base):
+    __tablename__ = "aupay_payslip_line"
+
+    id: Mapped[uuid.UUID] = _id_column()
+    company_id: Mapped[uuid.UUID] = _company_column()
+    payslip_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("aupay_payslip.id", ondelete="CASCADE"), nullable=False, index=True)
+    code: Mapped[str] = mapped_column(sa.String(30), nullable=False)
+    name: Mapped[str] = mapped_column(sa.String(200), nullable=False, server_default="")
+    category: Mapped[str] = mapped_column(sa.String(30), nullable=False, server_default="gross")
+    hours: Mapped[float] = mapped_column(sa.Numeric(10, 4), nullable=False, server_default="0")
+    rate: Mapped[float] = mapped_column(sa.Numeric(14, 4), nullable=False, server_default="0")
+    amount: Mapped[float] = mapped_column(sa.Numeric(14, 2), nullable=False, server_default="0")
+    taxable: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, server_default=sa.true())
+    is_ote: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False, server_default=sa.true())
+    gl_account: Mapped[str] = mapped_column(sa.String(30), nullable=False, server_default="")
+    position: Mapped[int] = mapped_column(sa.Integer(), nullable=False, server_default="0")

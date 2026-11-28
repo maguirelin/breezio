@@ -264,6 +264,30 @@ def make_env(tmp_path, monkeypatch):
         async def _company_locations():
             return {"items": locs, "total": len(locs)}
 
+        # A stand-in for Celerp's accounting API, which the payroll module calls
+        # through api_request to post journals. It keeps what it was sent in
+        # `ledger`, and answers a repeated idempotency token with the same
+        # journal, as Celerp does.
+        ledger = {"chart": {"2130": {"code": "2130", "name": "Withholding Tax Payable"}},
+                  "created": [], "journals": {}}
+
+        @api.get("/accounting/chart")
+        async def _chart():
+            return {"items": list(ledger["chart"].values())}
+
+        @api.post("/accounting/accounts")
+        async def _create_account(body: dict):
+            ledger["chart"][body["code"]] = body
+            ledger["created"].append(body["code"])
+            return body
+
+        @api.post("/accounting/journal-entries")
+        async def _journal(body: dict):
+            token = body["idempotency_token"]
+            if token not in ledger["journals"]:
+                ledger["journals"][token] = {"je_id": f"je:{len(ledger['journals']) + 1}", **body}
+            return {"je_id": ledger["journals"][token]["je_id"], "status": "posted"}
+
         api.dependency_overrides[get_session] = _session_override
         api.dependency_overrides[get_current_company_id] = lambda: acting["company_id"]
         api.dependency_overrides[get_current_role] = lambda: role
@@ -301,8 +325,10 @@ def make_env(tmp_path, monkeypatch):
         client = TestClient(ui_app)
         client.cookies.set(COOKIE_NAME, _fake_token(company_id, role))
 
-        return Env(client, TestClient(wrapped_api, base_url="http://api"), sync_engine,
-                   company_id, other_company_id, locs, inject, acting)
+        env = Env(client, TestClient(wrapped_api, base_url="http://api"), sync_engine,
+                  company_id, other_company_id, locs, inject, acting)
+        env.ledger = ledger
+        return env
 
     return _make
 

@@ -1,0 +1,32 @@
+{
+  "id": "breezio-au-payroll.pay-runs",
+  "title": "Run payroll",
+  "summary": "Create a pay run, check each payslip, finalise it, post it to the ledger, then download the bank file and payslips.",
+  "keywords": ["payroll", "pay run", "payslip", "aba", "bank file", "journal", "finalise"],
+  "routes": ["/payroll/pay-runs"],
+  "permission": "manage_accounting",
+  "order": 2,
+  "steps": [
+    {
+      "text": "Open Payroll, then Pay runs. Choose the pay frequency, the period and the payment date, and create a draft. Everyone active on that frequency is included, with ordinary pay worked out from their rate.",
+      "labels": {}, "image": null,
+      "capture": {"route": "/payroll/pay-runs", "selector": "main", "actions": []}
+    },
+    {
+      "text": "Review each payslip. Add overtime, allowances, bonuses, deductions or salary sacrifice with Add a pay line; every change recalculates tax, super and net pay. A payslip that cannot be calculated says why in its notes.",
+      "labels": {}, "image": null,
+      "capture": {"route": "/payroll/pay-runs", "selector": "main", "actions": []}
+    },
+    {
+      "text": "Finalise locks the run. It is only possible with a tax table that has been verified against the ATO's published schedules. After finalising, nothing on the run changes: correct a mistake in a new pay run.",
+      "labels": {}, "image": null,
+      "capture": {"route": "/payroll/pay-runs", "selector": "main", "actions": []}
+    },
+    {
+      "text": "Post to ledger sends the run's journal to Celerp accounting: wages and super expense, and PAYG, super, deductions and net wages payable. Posting twice never makes a second journal. Then download the bank file (ABA) to pay net wages through your bank, and the payslip PDFs to give each employee.",
+      "labels": {}, "image": null,
+      "capture": {"route": "/payroll/pay-runs", "selector": "main", "actions": []}
+    }
+  ],
+  "related": ["breezio-au-payroll.overview"]
+}

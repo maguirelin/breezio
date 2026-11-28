@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: LicenseRef-Breezio-Proprietary
+"""The general ledger journal for one finalised pay run. Pure: no I/O.
+
+    Dr  Wages (or each earning line's own account)   gross earnings
+    Dr  Superannuation expense                         super guarantee
+        Cr  PAYG withholding payable                   tax withheld
+        Cr  Superannuation payable                     SG + salary sacrifice to super
+        Cr  Payroll deductions payable                 deductions + other salary sacrifice
+        Cr  Net wages payable                          net pay
+
+It balances because net = gross - salary sacrifice - PAYG - deductions. Paying
+the net wages, the ATO and the super funds later clears the payable accounts
+through the bank in Celerp. Leave provisions are not journalled yet.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from decimal import Decimal
+
+PRE_TAX = {"salary_sacrifice_super", "salary_sacrifice_other"}
+
+# purpose: (default code, account name, account type)
+DEFAULT_ACCOUNTS = {
+    "wages": ("6100", "Wages and Salaries", "expense"),
+    "super_expense": ("6110", "Superannuation Expense", "expense"),
+    "paygw_payable": ("2130", "Withholding Tax Payable", "liability"),
+    "super_payable": ("2160", "Superannuation Payable", "liability"),
+    "net_wages_payable": ("2170", "Net Wages Payable", "liability"),
+    "deductions_payable": ("2190", "Payroll Deductions Payable", "liability"),
+}
+
+
+@dataclass(frozen=True)
+class Posting:
+    account: str
+    debit: Decimal = Decimal("0")
+    credit: Decimal = Decimal("0")
+
+
+def account_codes(overrides: dict[str, str] | None) -> dict[str, str]:
+    """{purpose: code}, the company's own choices over the defaults."""
+    overrides = overrides or {}
+    return {purpose: (overrides.get(purpose) or default[0])
+            for purpose, default in DEFAULT_ACCOUNTS.items()}
+
+
+def pay_run_postings(payslips: list[dict], codes: dict[str, str]) -> list[Posting]:
+    """`payslips`: each {"lines": [{"category", "amount", "gl_account"}...],
+    "payg", "super_guarantee", "salary_sacrifice_super", "salary_sacrifice_other",
+    "deductions", "net"} with Decimal amounts."""
+    debits: dict[str, Decimal] = defaultdict(Decimal)
+    credits: dict[str, Decimal] = defaultdict(Decimal)
+    for slip in payslips:
+        for line in slip["lines"]:
+            if line["category"] in PRE_TAX or line["category"] == "deduction":
+                continue
+            debits[line.get("gl_account") or codes["wages"]] += Decimal(line["amount"])
+        debits[codes["super_expense"]] += Decimal(slip["super_guarantee"])
+        credits[codes["paygw_payable"]] += Decimal(slip["payg"])
+        credits[codes["super_payable"]] += (Decimal(slip["super_guarantee"])
+                                            + Decimal(slip["salary_sacrifice_super"]))
+        credits[codes["deductions_payable"]] += (Decimal(slip["deductions"])
+                                                 + Decimal(slip["salary_sacrifice_other"]))
+        credits[codes["net_wages_payable"]] += Decimal(slip["net"])
+    postings = [Posting(code, debit=amount) for code, amount in sorted(debits.items()) if amount]
+    postings += [Posting(code, credit=amount) for code, amount in sorted(credits.items()) if amount]
+    total_dr = sum((p.debit for p in postings), Decimal("0"))
+    total_cr = sum((p.credit for p in postings), Decimal("0"))
+    if total_dr != total_cr:
+        raise ValueError(f"pay run journal does not balance: Dr {total_dr} != Cr {total_cr}")
+    return postings

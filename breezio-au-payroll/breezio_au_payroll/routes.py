@@ -14,7 +14,8 @@ import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,14 +24,15 @@ from celerp.db import get_session
 from celerp.services.auth import get_current_company_id, get_current_user
 from celerp.services.permissions import require_permission
 
-from breezio_au_payroll import vault
+from breezio_au_payroll import aba, journal, ledger, payrun, payslip_pdf, vault
 from breezio_au_payroll.calc import pay as pay_calc
-from breezio_au_payroll.calc.payg import PERIODS, TaxProfile
+from breezio_au_payroll.calc.payg import PERIODS
 from breezio_au_payroll.calc.tables import TableError, load_tables, table_for
 from breezio_au_payroll.models import (
     EMPLOYMENT_BASIS, INCOME_TYPES, MEDICARE, PAY_ITEM_CATEGORIES, RESIDENCY, TFN_STATUS,
-    Employee, PayItem, PayrollSettings,
+    Employee, PayItem, PayrollSettings, PayRun, Payslip, PayslipLine,
 )
+from breezio_au_payroll.payrun import PayRunError, profile_of
 
 router = APIRouter(prefix="/api/payroll", tags=["payroll"],
                    dependencies=[Depends(get_current_user),
@@ -103,13 +105,19 @@ def serialize_employee(e: Employee) -> dict:
     }
 
 
+ABA_FIELDS = ("aba_bank_code", "aba_user_name", "aba_user_id", "aba_bsb",
+              "aba_account_number", "aba_account_name")
+
+
 def serialize_settings(s: PayrollSettings | None) -> dict:
     if s is None:
         return {"configured": False, "payer_name": "", "abn": "", "branch": "001", "bms_id": "",
-                "default_pay_frequency": "fortnightly", "gl_accounts": {}}
+                "default_pay_frequency": "fortnightly", "gl_accounts": {},
+                **{f: "" for f in ABA_FIELDS}}
     return {"configured": True, "payer_name": s.payer_name, "abn": s.abn, "branch": s.branch,
             "bms_id": s.bms_id, "default_pay_frequency": s.default_pay_frequency,
-            "gl_accounts": s.gl_accounts or {}}
+            "gl_accounts": s.gl_accounts or {},
+            **{f: getattr(s, f) for f in ABA_FIELDS}}
 
 
 def serialize_pay_item(p: PayItem) -> dict:
@@ -127,6 +135,12 @@ class SettingsIn(BaseModel):
     bms_id: str | None = Field(default=None, max_length=200)
     default_pay_frequency: str | None = None
     gl_accounts: dict[str, str] | None = None
+    aba_bank_code: str | None = Field(default=None, pattern=r"^[A-Za-z]{3}$")
+    aba_user_name: str | None = Field(default=None, max_length=26)
+    aba_user_id: str | None = Field(default=None, pattern=r"^\d{6}$")
+    aba_bsb: str | None = Field(default=None, pattern=r"^\d{3}-?\d{3}$")
+    aba_account_number: str | None = Field(default=None, pattern=r"^\d{1,9}$")
+    aba_account_name: str | None = Field(default=None, max_length=32)
 
 
 class EmployeeIn(BaseModel):
@@ -241,12 +255,6 @@ async def _apply_employee(session: AsyncSession, company_id, e: Employee, body: 
         setattr(e, key, value)
 
 
-def profile_of(e: Employee) -> TaxProfile:
-    return TaxProfile(residency=e.residency, tax_free_threshold=e.tax_free_threshold,
-                      medicare_variation=e.medicare_variation, tfn_status=e.tfn_status,
-                      study_loan=e.study_loan)
-
-
 def serialize_result(r: pay_calc.PayResult) -> dict:
     return {
         "gross": str(r.gross), "taxable_gross": str(r.taxable_gross), "payg": str(r.payg),
@@ -280,6 +288,11 @@ async def put_settings(body: SettingsIn, company_id=Depends(get_current_company_
         data["abn"] = _digits(data["abn"])
     if "default_pay_frequency" in data:
         _choice(data["default_pay_frequency"], dict.fromkeys(PERIODS), "default_pay_frequency")
+    unknown = set(data.get("gl_accounts") or {}) - set(journal.DEFAULT_ACCOUNTS)
+    if unknown:
+        raise HTTPException(422, f"gl_accounts keys must be among: {', '.join(journal.DEFAULT_ACCOUNTS)}")
+    if data.get("aba_bank_code"):
+        data["aba_bank_code"] = data["aba_bank_code"].upper()
     row = await _settings(session, company_id)
     if row is None:
         row = PayrollSettings(company_id=company_id)
@@ -388,6 +401,342 @@ async def preview_pay(body: PreviewIn, company_id=Depends(get_current_company_id
     except (TableError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from None
     return serialize_result(result)
+
+
+# ── pay runs ──────────────────────────────────────────────────────────────────
+
+class PayRunIn(BaseModel):
+    period: str
+    period_start: date
+    period_end: date
+    payment_date: date
+    employee_ids: list[str] | None = None
+
+
+class LineIn(BaseModel):
+    code: str = Field(default="ADJ", min_length=1, max_length=30)
+    name: str = Field(default="", max_length=200)
+    category: str = "gross"
+    hours: Decimal = Field(default=Decimal("0"), ge=0)
+    rate: Decimal = Field(default=Decimal("0"), ge=0)
+    amount: Decimal | None = Field(default=None, ge=0)
+    taxable: bool = True
+    is_ote: bool = True
+    gl_account: str = Field(default="", max_length=30)
+
+
+def _d(value) -> str:
+    return str(Decimal(value or 0).quantize(Decimal("0.01")))
+
+
+def _hours(value) -> str:
+    return format(Decimal(value or 0).quantize(Decimal("0.0001")), "f")
+
+
+def serialize_line(l: PayslipLine) -> dict:
+    return {"id": str(l.id), "code": l.code, "name": l.name, "category": l.category,
+            "hours": str(Decimal(l.hours or 0).normalize()), "rate": str(Decimal(l.rate or 0).normalize()),
+            "amount": _d(l.amount), "taxable": l.taxable, "is_ote": l.is_ote, "gl_account": l.gl_account}
+
+
+SLIP_MONEY = ("gross", "taxable_gross", "payg", "deductions", "salary_sacrifice_super",
+              "salary_sacrifice_other", "net", "ote", "super_guarantee")
+
+
+def serialize_slip(slip: Payslip, lines: list[PayslipLine] | None = None) -> dict:
+    out = {"id": str(slip.id), "employee_id": str(slip.employee_id), "name": slip.snapshot.get("name", ""),
+           "snapshot": slip.snapshot, "error": slip.error, "warnings": slip.warnings or [],
+           "annual_leave_hours": _hours(slip.annual_leave_hours),
+           "personal_leave_hours": _hours(slip.personal_leave_hours),
+           **{f: _d(getattr(slip, f)) for f in SLIP_MONEY}}
+    if lines is not None:
+        out["lines"] = [serialize_line(l) for l in lines]
+    return out
+
+
+def serialize_run(run: PayRun, slips: list[Payslip]) -> dict:
+    totals = {f: _d(sum((Decimal(getattr(s, f) or 0) for s in slips), Decimal("0"))) for f in SLIP_MONEY}
+    return {"id": str(run.id), "period": run.period, "period_start": run.period_start.isoformat(),
+            "period_end": run.period_end.isoformat(), "payment_date": run.payment_date.isoformat(),
+            "status": run.status, "table_year": run.table_year, "table_status": run.table_status,
+            "journal_id": run.journal_id, "employees": len(slips),
+            "errors": sum(1 for s in slips if s.error), "totals": totals}
+
+
+async def _run(session: AsyncSession, company_id, run_id: str) -> PayRun:
+    try:
+        rid = uuid.UUID(str(run_id))
+    except (ValueError, TypeError):
+        raise HTTPException(404, "Pay run not found") from None
+    run = (await session.execute(select(PayRun).where(
+        PayRun.id == rid, PayRun.company_id == company_id))).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(404, "Pay run not found")
+    return run
+
+
+async def _slip(session: AsyncSession, run: PayRun, slip_id: str) -> Payslip:
+    try:
+        sid = uuid.UUID(str(slip_id))
+    except (ValueError, TypeError):
+        raise HTTPException(404, "Payslip not found") from None
+    slip = (await session.execute(select(Payslip).where(
+        Payslip.id == sid, Payslip.pay_run_id == run.id))).scalar_one_or_none()
+    if slip is None:
+        raise HTTPException(404, "Payslip not found")
+    return slip
+
+
+def _draft_only(run: PayRun) -> None:
+    if run.status != "draft":
+        raise HTTPException(409, f"This pay run is {run.status} and can no longer be changed. "
+                                 "Make a correction in a new pay run.")
+
+
+async def _detail(session: AsyncSession, run: PayRun) -> dict:
+    slips = await payrun.payslips_of(session, run)
+    slips.sort(key=lambda s: s.snapshot.get("name", ""))
+    body = serialize_run(run, slips)
+    body["payslips"] = [serialize_slip(s, await payrun.lines_of(session, s)) for s in slips]
+    return body
+
+
+@router.get("/pay-runs")
+async def list_pay_runs(company_id=Depends(get_current_company_id),
+                        session: AsyncSession = Depends(get_session)):
+    runs = list((await session.execute(select(PayRun).where(
+        PayRun.company_id == company_id, PayRun.status != "discarded")
+        .order_by(PayRun.payment_date.desc(), PayRun.created_at.desc()))).scalars())
+    items = [serialize_run(r, await payrun.payslips_of(session, r)) for r in runs]
+    return {"items": items, "total": len(items)}
+
+
+@router.post("/pay-runs", status_code=201)
+async def create_pay_run(body: PayRunIn, company_id=Depends(get_current_company_id),
+                         session: AsyncSession = Depends(get_session)):
+    try:
+        run = await payrun.create(session, company_id, period=body.period,
+                                  period_start=body.period_start, period_end=body.period_end,
+                                  payment_date=body.payment_date, employee_ids=body.employee_ids,
+                                  tables=TABLES)
+    except ValueError:
+        raise HTTPException(404, "One or more employees were not found") from None
+    except PayRunError as exc:
+        raise HTTPException(exc.status, exc.detail) from None
+    await session.commit()
+    return await _detail(session, run)
+
+
+@router.get("/pay-runs/{run_id}")
+async def get_pay_run(run_id: str, company_id=Depends(get_current_company_id),
+                      session: AsyncSession = Depends(get_session)):
+    return await _detail(session, await _run(session, company_id, run_id))
+
+
+@router.post("/pay-runs/{run_id}/payslips/{slip_id}/lines", status_code=201)
+async def add_line(run_id: str, slip_id: str, body: LineIn, company_id=Depends(get_current_company_id),
+                   session: AsyncSession = Depends(get_session)):
+    run = await _run(session, company_id, run_id)
+    _draft_only(run)
+    slip = await _slip(session, run, slip_id)
+    _choice(body.category, PAY_ITEM_CATEGORIES, "category")
+    data = body.model_dump()
+    if data["amount"] is None:
+        data["amount"] = (body.hours * body.rate).quantize(Decimal("0.01"))
+    position = len(await payrun.lines_of(session, slip))
+    session.add(PayslipLine(company_id=company_id, payslip_id=slip.id, position=position, **data))
+    await session.flush()
+    await payrun.recalculate(session, run, slip, TABLES, require_verified=False)
+    await session.commit()
+    return await _detail(session, run)
+
+
+@router.patch("/pay-runs/{run_id}/payslips/{slip_id}/lines/{line_id}")
+async def edit_line(run_id: str, slip_id: str, line_id: str, body: LineIn,
+                    company_id=Depends(get_current_company_id),
+                    session: AsyncSession = Depends(get_session)):
+    run = await _run(session, company_id, run_id)
+    _draft_only(run)
+    slip = await _slip(session, run, slip_id)
+    line = next((l for l in await payrun.lines_of(session, slip) if str(l.id) == line_id), None)
+    if line is None:
+        raise HTTPException(404, "Line not found")
+    data = body.model_dump(exclude_unset=True)
+    if "category" in data:
+        _choice(data["category"], PAY_ITEM_CATEGORIES, "category")
+    if data.get("amount") is None and ("hours" in data or "rate" in data):
+        data["amount"] = (Decimal(data.get("hours", line.hours)) * Decimal(data.get("rate", line.rate))
+                          ).quantize(Decimal("0.01"))
+    data = {k: v for k, v in data.items() if v is not None}
+    for key, value in data.items():
+        setattr(line, key, value)
+    await session.flush()
+    await payrun.recalculate(session, run, slip, TABLES, require_verified=False)
+    await session.commit()
+    return await _detail(session, run)
+
+
+@router.delete("/pay-runs/{run_id}/payslips/{slip_id}/lines/{line_id}")
+async def delete_line(run_id: str, slip_id: str, line_id: str,
+                      company_id=Depends(get_current_company_id),
+                      session: AsyncSession = Depends(get_session)):
+    run = await _run(session, company_id, run_id)
+    _draft_only(run)
+    slip = await _slip(session, run, slip_id)
+    line = next((l for l in await payrun.lines_of(session, slip) if str(l.id) == line_id), None)
+    if line is None:
+        raise HTTPException(404, "Line not found")
+    await session.delete(line)
+    await session.flush()
+    await payrun.recalculate(session, run, slip, TABLES, require_verified=False)
+    await session.commit()
+    return await _detail(session, run)
+
+
+@router.post("/pay-runs/{run_id}/discard")
+async def discard_pay_run(run_id: str, company_id=Depends(get_current_company_id),
+                          session: AsyncSession = Depends(get_session)):
+    run = await _run(session, company_id, run_id)
+    _draft_only(run)
+    run.status = "discarded"
+    await session.commit()
+    return await _detail(session, run)
+
+
+@router.post("/pay-runs/{run_id}/finalise")
+async def finalise_pay_run(run_id: str, company_id=Depends(get_current_company_id),
+                           session: AsyncSession = Depends(get_session)):
+    run = await _run(session, company_id, run_id)
+    try:
+        await payrun.finalise(session, run, TABLES)
+    except PayRunError as exc:
+        await session.rollback()
+        raise HTTPException(exc.status, exc.detail) from None
+    await session.commit()
+    return await _detail(session, run)
+
+
+async def _journal_inputs(session: AsyncSession, run: PayRun) -> list[dict]:
+    out = []
+    for slip in await payrun.payslips_of(session, run):
+        lines = await payrun.lines_of(session, slip)
+        out.append({"lines": [{"category": l.category, "amount": Decimal(l.amount),
+                               "gl_account": l.gl_account} for l in lines],
+                    **{f: Decimal(getattr(slip, f) or 0) for f in
+                       ("payg", "super_guarantee", "salary_sacrifice_super",
+                        "salary_sacrifice_other", "deductions", "net")}})
+    return out
+
+
+@router.get("/pay-runs/{run_id}/journal")
+async def preview_journal(run_id: str, company_id=Depends(get_current_company_id),
+                          session: AsyncSession = Depends(get_session)):
+    """The journal this run posts (or posted), without posting it."""
+    run = await _run(session, company_id, run_id)
+    settings = await _settings(session, company_id)
+    codes = journal.account_codes(settings.gl_accounts if settings else None)
+    postings = journal.pay_run_postings(await _journal_inputs(session, run), codes)
+    return {"date": run.payment_date.isoformat(), "memo": _memo(run),
+            "entries": [{"account": p.account, "debit": _d(p.debit), "credit": _d(p.credit)}
+                        for p in postings]}
+
+
+def _memo(run: PayRun) -> str:
+    return (f"Payroll {run.period_start.isoformat()} to {run.period_end.isoformat()}, "
+            f"paid {run.payment_date.isoformat()}")
+
+
+@router.post("/pay-runs/{run_id}/post")
+async def post_pay_run(run_id: str, request: Request, company_id=Depends(get_current_company_id),
+                       session: AsyncSession = Depends(get_session)):
+    """Post the finalised run's journal to Celerp's general ledger."""
+    run = await _run(session, company_id, run_id)
+    if run.status in ("posted", "paid"):
+        return await _detail(session, run)
+    if run.status != "finalised":
+        raise HTTPException(409, "Finalise the pay run before posting it")
+    settings = await _settings(session, company_id)
+    codes = journal.account_codes(settings.gl_accounts if settings else None)
+    inputs = await _journal_inputs(session, run)
+    postings = journal.pay_run_postings(inputs, codes)
+    line_accounts = {l["gl_account"] for slip in inputs for l in slip["lines"] if l["gl_account"]}
+    try:
+        await ledger.prepare_accounts(request, codes, line_accounts)
+        run.journal_id = await ledger.post_journal(
+            request, date=run.payment_date.isoformat(), memo=_memo(run),
+            token=f"aupay:payrun:{run.id}", postings=postings)
+    except ledger.LedgerError as exc:
+        raise HTTPException(exc.status if exc.status >= 400 else 502, exc.detail) from None
+    run.status = "posted"
+    run.posted_at = datetime.now(timezone.utc)
+    await session.commit()
+    return await _detail(session, run)
+
+
+@router.post("/pay-runs/{run_id}/mark-paid")
+async def mark_paid(run_id: str, company_id=Depends(get_current_company_id),
+                    session: AsyncSession = Depends(get_session)):
+    run = await _run(session, company_id, run_id)
+    if run.status == "paid":
+        return await _detail(session, run)
+    if run.status != "posted":
+        raise HTTPException(409, "Post the pay run to the ledger before marking it paid")
+    run.status = "paid"
+    run.paid_at = datetime.now(timezone.utc)
+    await session.commit()
+    return await _detail(session, run)
+
+
+@router.get("/pay-runs/{run_id}/aba")
+async def aba_file(run_id: str, balance: bool = False, company_id=Depends(get_current_company_id),
+                   session: AsyncSession = Depends(get_session)):
+    """The bank file for the run's net pay. Decrypts account numbers to write it."""
+    run = await _run(session, company_id, run_id)
+    if run.status not in ("finalised", "posted", "paid"):
+        raise HTTPException(409, "Finalise the pay run before making its bank file")
+    s = await _settings(session, company_id)
+    if s is None:
+        raise HTTPException(422, "Set up payroll settings, including the payer's bank details, first")
+    payer = aba.Payer(s.aba_bank_code, s.aba_user_name or s.payer_name, s.aba_user_id, s.aba_bsb,
+                      s.aba_account_number, s.aba_account_name)
+    payments = []
+    for slip in await payrun.payslips_of(session, run):
+        if Decimal(slip.net or 0) <= 0:
+            continue
+        e = await session.get(Employee, slip.employee_id)
+        if not e.bank_account_cipher or not e.bank_bsb:
+            raise HTTPException(422, f"{e.display_name} has no bank account on record")
+        try:
+            number = await vault.decrypt(session, company_id, e.bank_account_cipher)
+        except vault.VaultUnavailable as exc:
+            raise HTTPException(409, f"{e.display_name}'s bank account cannot be read on this "
+                                     f"installation ({exc}). Re-enter it.") from None
+        payments.append(aba.Payment(e.bank_bsb, number, e.bank_account_name or e.display_name,
+                                    Decimal(slip.net), f"PAY {run.payment_date:%d%m%y}"))
+    try:
+        content = aba.build(payer, payments, run.payment_date, balance=balance)
+    except aba.AbaError as exc:
+        raise HTTPException(422, str(exc)) from None
+    name = f"payroll-{run.payment_date.isoformat()}.aba"
+    return Response(content, media_type="text/plain",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.get("/pay-runs/{run_id}/payslips/{slip_id}/pdf")
+async def payslip_pdf_route(run_id: str, slip_id: str, company_id=Depends(get_current_company_id),
+                            session: AsyncSession = Depends(get_session)):
+    run = await _run(session, company_id, run_id)
+    if run.status not in ("finalised", "posted", "paid"):
+        raise HTTPException(409, "Payslips are issued once the pay run is finalised")
+    slip = await _slip(session, run, slip_id)
+    body = serialize_run(run, [slip])
+    pdf = payslip_pdf.render(payer=serialize_settings(await _settings(session, company_id)),
+                             run=body, slip=serialize_slip(slip),
+                             lines=[serialize_line(l) for l in await payrun.lines_of(session, slip)])
+    name = f"payslip-{run.payment_date.isoformat()}-{slip.snapshot.get('name', 'employee')}.pdf"
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", name)
+    return Response(pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{safe}"'})
 
 
 def setup_api_routes(app) -> None:
