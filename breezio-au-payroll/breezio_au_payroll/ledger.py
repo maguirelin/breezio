@@ -37,9 +37,9 @@ def _detail(r) -> str:
     return detail if isinstance(detail, str) else str(body)[:200]
 
 
-async def _call(request, method: str, path: str, **kw):
+async def _call(request, method: str, path: str, *, json: dict | None = None):
     try:
-        r = await api_request(request, method, path, **kw)
+        r = await api_request(request, method, path, json=json)
     except Exception as exc:  # noqa: BLE001 - unreachable is one fact to the user
         raise LedgerError(503, "Celerp accounting could not be reached. Is the accounting "
                                "module turned on?") from exc
