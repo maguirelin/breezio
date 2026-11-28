@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LicenseRef-Breezio-Proprietary
-"""UI for breezio-au-payroll: the employee list and pay runs.
+"""UI for breezio-au-payroll: employees (list and edit page) and pay runs.
 
 Rendering is separate from fetching (`_list_view` takes plain data), every
 fragment goes through `to_xml`, every class is one core already styles, and the
@@ -74,7 +74,7 @@ def _rate(item: dict) -> str:
 
 def _row(item: dict) -> Tr:
     return Tr(
-        Td(item["name"]),
+        Td(A(item["name"], href=f"/payroll/employees/{item['id']}")),
         Td(BASIS.get(item.get("employment_basis"), EMPTY)),
         Td((item.get("pay_frequency") or "").capitalize() or EMPTY),
         Td(_rate(item), cls="cell--number"),
@@ -105,14 +105,16 @@ def _content(items: list[dict], *, can_edit: bool, error: str | None = None) -> 
     return Div(_table(items), table_pager(TABLE_ID), id=CONTENT_ID)
 
 
-def _list_view(items: list[dict], *, can_edit: bool, error: str | None = None) -> Div:
-    actions = []
+def _list_view(items: list[dict], *, can_edit: bool, error: str | None = None,
+               archived: bool = False) -> Div:
+    actions = [A("Active employees" if archived else "Archived", cls="btn btn--sm btn--ghost",
+                 href="/payroll" if archived else "/payroll?show=archived")]
     if can_edit:
         actions.append(Button("Add employee", type="button", cls="btn btn--primary",
                               hx_post="/payroll/create-blank", hx_swap="none"))
     return Div(
         breadcrumbs([("Payroll", None), ("Employees", None)]),
-        page_header("Employees", *actions),
+        page_header("Archived employees" if archived else "Employees", *actions),
         _content(items, can_edit=can_edit, error=error),
         Script(ENHANCED_TABLE_JS))
 
@@ -122,14 +124,16 @@ def setup_ui_routes(app) -> None:
 
     @app.get("/payroll")
     async def payroll_page(request: Request):
-        status, payload = await _call(request, "GET", API)
+        archived = request.query_params.get("show") == "archived"
+        status, payload = await _call(request, "GET", API,
+                                      params={"show": "archived"} if archived else None)
         if status == 401:
             return RedirectResponse("/login", status_code=302)
         if status == 403:
             return RedirectResponse("/dashboard", status_code=302)
         settings, can_edit = await _context(request)
         body = _list_view(payload.get("items", []), can_edit=can_edit,
-                          error=None if status == 200 else LIST_ERROR)
+                          error=None if status == 200 else LIST_ERROR, archived=archived)
         return await base_shell(body, title="Employees - Celerp", nav_active="payroll_employees",
                                 request=request, company_settings=settings)
 
@@ -143,7 +147,7 @@ def setup_ui_routes(app) -> None:
             detail = payload.get("detail") if isinstance(payload.get("detail"), str) else ""
             return HTMLResponse("", status_code=status or 502, headers=toast_header(
                 detail or "The employee could not be added", "error"))
-        return HTMLResponse("", headers={"HX-Redirect": "/payroll"})
+        return HTMLResponse("", headers={"HX-Redirect": f"/payroll/employees/{payload['id']}"})
 
     @app.get("/payroll/content")
     async def payroll_content(request: Request):
@@ -157,7 +161,181 @@ def setup_ui_routes(app) -> None:
                          error=None if status == 200 else LIST_ERROR)
         return HTMLResponse(to_xml(block))
 
+    _setup_employee_routes(app)
     _setup_pay_run_routes(app)
+
+
+# ── employee edit page ────────────────────────────────────────────────────────
+
+EMPLOYEE_FORM_ID = "payroll-employee-form"
+CHOICES = {
+    "employment_basis": list(BASIS.items()),
+    "residency": [("resident", "Australian resident"), ("foreign", "Foreign resident"),
+                  ("whm", "Working holiday maker")],
+    "medicare_variation": [("none", "No variation"), ("half", "Half exemption"),
+                           ("full", "Full exemption")],
+    "tfn_status": [("provided", "Provided"), ("applied", "Applied for"),
+                   ("under18", "Under 18, earning under the threshold"),
+                   ("pensioner", "Pensioner"), ("not_provided", "Not provided")],
+    "income_type": [("SAW", "Salary and wages"), ("CHP", "Closely held payee"),
+                    ("IAA", "Inbound assignee to Australia"), ("WHM", "Working holiday maker"),
+                    ("SWP", "Seasonal worker programme"), ("FEI", "Foreign employment income"),
+                    ("JPD", "Joint petroleum development area"), ("VOL", "Voluntary agreement"),
+                    ("LAB", "Labour hire"), ("OSP", "Other specified payments")],
+    "pay_frequency": [(p, p.capitalize()) for p in ("weekly", "fortnightly", "monthly", "quarterly")],
+    "rate_unit": [("hour", "Per hour"), ("annual", "Per year (salary)")],
+}
+# (section, [(field, label, kind)]); kind: text | date | number | select | check | secret
+EMPLOYEE_SECTIONS = [
+    ("Personal", [("first_name", "First name", "text"), ("last_name", "Last name", "text"),
+                  ("email", "Email", "text"), ("date_of_birth", "Date of birth", "date"),
+                  ("start_date", "Start date", "date"), ("end_date", "End date", "date")]),
+    ("Tax", [("employment_basis", "Employment basis", "select"),
+             ("residency", "Residency for tax", "select"),
+             ("tax_free_threshold", "Claims the tax-free threshold", "check"),
+             ("medicare_variation", "Medicare levy variation", "select"),
+             ("study_loan", "Has a study or training support loan", "check"),
+             ("tfn_status", "Tax file number", "select"),
+             ("tfn", "TFN (leave blank to keep the one on file)", "secret"),
+             ("income_type", "STP income type", "select"),
+             ("country_code", "Country code (STP)", "text")]),
+    ("Pay", [("pay_frequency", "Pay frequency", "select"), ("rate_unit", "Rate is", "select"),
+             ("pay_rate", "Rate", "number"),
+             ("ordinary_hours_per_week", "Ordinary hours per week", "number"),
+             ("award_code", "Award code", "text"), ("classification", "Classification", "text")]),
+    ("Superannuation", [("super_fund_usi", "Fund USI", "text"), ("super_fund_abn", "Fund ABN", "text"),
+                        ("super_member_number", "Member number", "text")]),
+    ("Bank", [("bank_bsb", "BSB", "text"),
+              ("bank_account", "Account number (leave blank to keep the one on file)", "secret"),
+              ("bank_account_name", "Account name", "text")]),
+]
+CHECKBOXES = [f for _s, fields in EMPLOYEE_SECTIONS for f, _l, k in fields if k == "check"]
+EMPLOYEE_ERROR = "This employee could not be loaded, so none of their details are shown."
+
+
+def _field(employee: dict, field: str, label: str, kind: str, *, can_edit: bool) -> Div:
+    value = employee.get(field)
+    disabled = {} if can_edit else {"disabled": True}
+    if kind == "select":
+        control = Select(*[Option(text, value=key, selected=key == value) for key, text in CHOICES[field]],
+                         name=field, cls="form-input", aria_label=label, **disabled)
+    elif kind == "check":
+        return Div(Label(Input(type="checkbox", name=field, value="on", checked=bool(value), **disabled),
+                         " ", label, cls="form-label--inline"), cls="form-group form-group--inline")
+    elif kind == "secret":
+        masked = employee.get("tfn_masked" if field == "tfn" else "bank_account_masked")
+        control = Input(type="password", name=field, value="", autocomplete="off", cls="form-input",
+                        placeholder=f"On file: {masked}" if masked else "Not on file",
+                        aria_label=label, **disabled)
+    else:
+        attrs = {"step": "0.0001", "min": "0"} if kind == "number" else {}
+        shown = "" if value is None else str(value)
+        control = Input(type=kind, name=field, value=shown, cls="form-input", aria_label=label,
+                        **attrs, **disabled)
+    return Div(Label(label, cls="form-label"), control, cls="form-group")
+
+
+def _employee_form(employee: dict, *, can_edit: bool) -> Form:
+    sections = [Div(H3(title, cls="section-title"),
+                    *[_field(employee, f, label, kind, can_edit=can_edit) for f, label, kind in fields],
+                    cls="section-card")
+                for title, fields in EMPLOYEE_SECTIONS]
+    actions = (Div(Button("Save", type="submit", cls="btn btn--primary"), cls="form-actions")
+               if can_edit else "")
+    return Form(*sections, actions, id=EMPLOYEE_FORM_ID, cls="form-card",
+                hx_post=f"/payroll/employees/{employee['id']}/save",
+                hx_target=f"#{EMPLOYEE_FORM_ID}", hx_swap="outerHTML")
+
+
+def _employee_view(employee: dict, *, can_edit: bool) -> Div:
+    actions = []
+    if can_edit:
+        verb = "restore" if employee["archived"] else "archive"
+        actions.append(Button(verb.capitalize(), type="button", cls="btn btn--sm btn--ghost",
+                              hx_post=f"/payroll/employees/{employee['id']}/{verb}", hx_swap="none"))
+    notices = [flash("This employee is archived and is left out of new pay runs.", kind="info")
+               ] if employee["archived"] else []
+    return Div(breadcrumbs([("Payroll", None), ("Employees", "/payroll"), (employee["name"], None)]),
+               page_header(employee["name"], *actions), *notices,
+               _employee_form(employee, can_edit=can_edit))
+
+
+def _employee_body(form) -> dict:
+    """The PATCH body from the submitted form. Blank secrets are left out, so the
+    stored TFN and account number stay; blank dates are cleared."""
+    body: dict = {}
+    for _title, fields in EMPLOYEE_SECTIONS:
+        for field, _label, kind in fields:
+            raw = (form.get(field) or "").strip()
+            if kind == "check":
+                body[field] = raw == "on"
+            elif kind == "secret":
+                if raw:
+                    body[field] = raw
+            elif kind in ("date", "number"):
+                body[field] = raw or None
+            else:
+                body[field] = raw
+    body["country_code"] = body.get("country_code", "").upper() or "AU"
+    if body.get("tfn"):
+        body.pop("tfn_status", None)   # entering a TFN marks it provided
+    for field in ("pay_rate", "ordinary_hours_per_week"):
+        if body.get(field) is None:
+            body.pop(field, None)
+    return body
+
+
+def _api_message(payload: dict, fallback: str) -> str:
+    detail = payload.get("detail")
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, list) and detail:                    # FastAPI validation shape
+        first = detail[0]
+        where = ".".join(str(x) for x in first.get("loc", [])[1:])
+        return f"{where}: {first.get('msg', '')}" if where else str(first.get("msg", fallback))
+    return fallback
+
+
+def _setup_employee_routes(app) -> None:
+
+    @app.get("/payroll/employees/{employee_id}")
+    async def employee_page(request: Request, employee_id: str):
+        status, employee = await _call(request, "GET", f"{API}/{employee_id}")
+        if status == 401:
+            return RedirectResponse("/login", status_code=302)
+        if status in (403, 404):
+            return RedirectResponse("/payroll", status_code=302)
+        settings, can_edit = await _context(request)
+        body = (_employee_view(employee, can_edit=can_edit) if status == 200 else
+                Div(flash(EMPLOYEE_ERROR, kind="error"),
+                    empty_state_cta("Could not load the employee", "Retry",
+                                    f"/payroll/employees/{employee_id}")))
+        return await base_shell(body, title="Employee - Celerp", nav_active="payroll_employees",
+                                request=request, company_settings=settings)
+
+    @app.post("/payroll/employees/{employee_id}/save")
+    async def employee_save(request: Request, employee_id: str):
+        body = _employee_body(await request.form())
+        status, payload = await _call(request, "PATCH", f"{API}/{employee_id}", json=body)
+        if status == 401:
+            return HTMLResponse("", status_code=401, headers={"HX-Redirect": "/login"})
+        if status != 200:
+            # Not swapped: the form stays as the user typed it, and the toast says why.
+            return HTMLResponse("", status_code=status or 502, headers=toast_header(
+                _api_message(payload, "The employee could not be saved"), "error"))
+        _settings, can_edit = await _context(request)
+        return HTMLResponse(to_xml(_employee_form(payload, can_edit=can_edit)),
+                            headers=toast_header(f"Saved {payload['name']}", "success"))
+
+    @app.post("/payroll/employees/{employee_id}/{verb}")
+    async def employee_archive(request: Request, employee_id: str, verb: str):
+        if verb not in ("archive", "restore"):
+            return HTMLResponse("", status_code=404)
+        status, payload = await _call(request, "POST", f"{API}/{employee_id}/{verb}")
+        if status != 200:
+            return HTMLResponse("", status_code=status or 502, headers=toast_header(
+                _api_message(payload, f"The employee could not be {verb}d"), "error"))
+        return HTMLResponse("", headers={"HX-Redirect": f"/payroll/employees/{employee_id}"})
 
 
 # ── pay runs ──────────────────────────────────────────────────────────────────

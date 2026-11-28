@@ -169,7 +169,7 @@ class EmployeeIn(BaseModel):
     super_fund_usi: str | None = Field(default=None, max_length=20)
     super_fund_abn: str | None = None
     super_member_number: str | None = Field(default=None, max_length=50)
-    bank_bsb: str | None = Field(default=None, pattern=r"^\d{3}-?\d{3}$")
+    bank_bsb: str | None = Field(default=None, pattern=r"^(\d{3}-?\d{3})?$")
     bank_account: str | None = None              # write-only
     bank_account_name: str | None = Field(default=None, max_length=32)
 

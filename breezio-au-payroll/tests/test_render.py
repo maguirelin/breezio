@@ -26,10 +26,10 @@ def test_unreachable_api_says_so_instead_of_an_empty_list(env):
     assert "No employees yet" not in r.text
 
 
-def test_create_blank_adds_an_employee(env):
+def test_create_blank_opens_the_new_employee(env):
     r = env.post("/payroll/create-blank")
-    assert r.headers.get("HX-Redirect") == "/payroll"
-    assert len(env.rows("aupay_employee")) == 1
+    [row] = env.rows("aupay_employee")
+    assert r.headers.get("HX-Redirect") == f"/payroll/employees/{row['id']}"
 
 
 def test_fragment_route_redirects_a_direct_load(env):
@@ -154,3 +154,100 @@ def test_every_class_the_module_uses_exists_in_core():
     classes.update(re.findall(r'"(badge--[a-z-]+)"', source))
     missing = sorted(c for c in classes if not re.search(rf"\.{re.escape(c)}(?![\w-])", css))
     assert missing == [], missing
+
+
+# ── employee edit page ──
+
+FORM = {"first_name": "Jo", "last_name": "Citizen", "email": "jo@example.com",
+        "date_of_birth": "1990-02-03", "start_date": "2026-07-01", "end_date": "",
+        "employment_basis": "P", "residency": "resident", "tax_free_threshold": "on",
+        "medicare_variation": "none", "tfn_status": "not_provided", "tfn": "",
+        "income_type": "SAW", "country_code": "au", "pay_frequency": "weekly",
+        "rate_unit": "hour", "pay_rate": "35.50", "ordinary_hours_per_week": "30",
+        "award_code": "MA000004", "classification": "Retail Employee Level 1",
+        "super_fund_usi": "STA0100AU", "super_fund_abn": "", "super_member_number": "123",
+        "bank_bsb": "062-000", "bank_account": "", "bank_account_name": "JO CITIZEN"}
+
+
+def _blank(env) -> str:
+    env.post("/payroll/create-blank")
+    return str(env.rows("aupay_employee")[0]["id"])
+
+
+def test_the_list_links_to_each_employee(env):
+    eid = _blank(env)
+    assert f'href="/payroll/employees/{eid}"' in env.get("/payroll").text
+
+
+def test_edit_page_shows_every_section(env):
+    eid = _blank(env)
+    page = env.get(f"/payroll/employees/{eid}").text
+    for heading in ("Personal", "Tax", "Pay", "Superannuation", "Bank"):
+        assert f">{heading}</h3>" in page
+    assert "Not on file" in page and "Save" in page
+
+
+def test_saving_the_form_updates_the_employee(env):
+    eid = _blank(env)
+    r = env.post(f"/payroll/employees/{eid}/save",
+                 data={**FORM, "tfn": "123 456 782", "bank_account": "12345678"})
+    assert r.status_code == 200, r.headers
+    assert "Saved Jo Citizen" in r.headers["HX-Trigger"]
+    assert "On file: *** *** 782" in r.text and "On file: ***678" in r.text
+    assert "123456782" not in r.text and "12345678" not in r.text
+    [row] = env.rows("aupay_employee")
+    assert (row["first_name"], row["employment_basis"], row["pay_frequency"]) == ("Jo", "P", "weekly")
+    assert (str(row["pay_rate"]), row["country_code"], row["tfn_status"]) == ("35.5000", "AU", "provided")
+    assert row["tax_free_threshold"] is True and row["study_loan"] is False
+
+
+def test_blank_secret_fields_keep_what_is_on_file(env):
+    eid = _blank(env)
+    env.post(f"/payroll/employees/{eid}/save",
+             data={**FORM, "tfn": "123456782", "bank_account": "12345678"})
+    before = env.rows("aupay_employee")[0]
+    env.post(f"/payroll/employees/{eid}/save",
+             data={**FORM, "tfn_status": "provided", "first_name": "Joanne"})
+    after = env.rows("aupay_employee")[0]
+    assert after["first_name"] == "Joanne"
+    assert after["tfn_cipher"] == before["tfn_cipher"]
+    assert after["bank_account_cipher"] == before["bank_account_cipher"]
+
+
+def test_an_unticked_box_is_saved_as_no(env):
+    eid = _blank(env)
+    form = {k: v for k, v in FORM.items() if k != "tax_free_threshold"}
+    env.post(f"/payroll/employees/{eid}/save", data=form)
+    assert env.rows("aupay_employee")[0]["tax_free_threshold"] is False
+
+
+def test_a_rejected_save_keeps_the_form_and_says_why(env):
+    eid = _blank(env)
+    r = env.post(f"/payroll/employees/{eid}/save", data={**FORM, "tfn": "123456789"})
+    assert r.status_code == 422 and r.text == ""      # nothing swapped: the typed values stay
+    assert "not a valid tax file number" in r.headers["HX-Trigger"]
+    assert env.rows("aupay_employee")[0]["first_name"] == "New"
+
+
+def test_archive_and_restore_from_the_page(env):
+    eid = _blank(env)
+    r = env.post(f"/payroll/employees/{eid}/archive")
+    assert r.headers["HX-Redirect"] == f"/payroll/employees/{eid}"
+    assert "is archived" in env.get(f"/payroll/employees/{eid}").text
+    assert "New employee" in env.get("/payroll?show=archived").text
+    env.post(f"/payroll/employees/{eid}/restore")
+    assert env.rows("aupay_employee")[0]["archived_at"] is None
+
+
+def test_an_unknown_employee_goes_back_to_the_list(env):
+    r = env.client.get("/payroll/employees/not-an-id", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "/payroll"
+
+
+def test_an_edited_employee_is_paid_from_their_new_rate(env):
+    eid = _blank(env)
+    env.post(f"/payroll/employees/{eid}/save", data={**FORM, "tfn": "123456782"})
+    run = env.api.post("/api/payroll/pay-runs", json={
+        "period": "weekly", "period_start": "2026-07-03", "period_end": "2026-07-09",
+        "payment_date": "2026-07-09"}).json()
+    assert run["payslips"][0]["gross"] == "1065.00"   # 30 h x $35.50

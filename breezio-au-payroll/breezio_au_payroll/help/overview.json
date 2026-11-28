@@ -1,9 +1,17 @@
 {
   "id": "breezio-au-payroll.overview",
-  "title": "Set up employees for Australian payroll",
-  "summary": "The Employees page lists everyone you pay, with their pay basis, rate and whether a tax file number is on record.",
-  "keywords": ["payroll", "employees", "tfn", "payg", "super"],
-  "routes": ["/payroll"],
+  "title": "Set up and edit employees",
+  "summary": "The Employees page lists everyone you pay. Open an employee to edit their personal, tax, pay, super and bank details.",
+  "keywords": [
+    "payroll",
+    "employees",
+    "tfn",
+    "payg",
+    "super"
+  ],
+  "routes": [
+    "/payroll"
+  ],
   "permission": "manage_accounting",
   "order": 1,
   "steps": [
@@ -11,7 +19,21 @@
       "text": "Open Payroll, then Employees, from the sidebar. Each row is one employee. Tax file numbers are stored encrypted and only the last three digits are ever shown.",
       "labels": {},
       "image": null,
-      "capture": {"route": "/payroll", "selector": "main", "actions": []}
+      "capture": {
+        "route": "/payroll",
+        "selector": "main",
+        "actions": []
+      }
+    },
+    {
+      "text": "Click an employee's name, or Add employee, to open their page. Fill in each section and press Save. The tax file number and bank account number are write-only: the page shows only their last three digits, and leaving the field blank keeps the one on file. Archive an employee who has left; they stay on record but are not added to new pay runs.",
+      "labels": {},
+      "image": null,
+      "capture": {
+        "route": "/payroll",
+        "selector": "main",
+        "actions": []
+      }
     }
   ],
   "related": []
