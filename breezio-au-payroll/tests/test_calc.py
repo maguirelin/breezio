@@ -152,10 +152,55 @@ def test_fy2026_27_scales_1_and_2(earnings, period, profile, expected):
     assert payg.withholding(earnings, period, profile, FY27) == expected
 
 
-def test_fy2026_27_still_has_no_foreign_resident_scale():
+@pytest.mark.parametrize("earnings,profile,expected", [
+    (D("1000"), payg.TaxProfile(residency="foreign"), D("300")),           # 299.997
+    (D("1000"), payg.TaxProfile(tfn_status="not_provided"), D("470")),
+    (D("1000"), payg.TaxProfile(medicare_variation="full"), D("118")),     # 0.3027 x 1000.99 - 185.1923
+    (D("300"), payg.TaxProfile(medicare_variation="full"), D("0")),
+    (D("900"), payg.TaxProfile(medicare_variation="half"), D("88")),       # 87.54, the <$908 band
+    (D("1000"), payg.TaxProfile(medicare_variation="half"), D("122")),     # 122.44, the <$1,135 band
+])
+def test_fy2026_27_scales_3_to_6(earnings, profile, expected):
+    assert payg.withholding(earnings, "weekly", profile, FY27) == expected
+
+
+def test_fy2026_27_has_every_scale_but_stays_unverified():
+    assert set(FY27.scales) == {"1", "2", "3", "5", "6"}
+    assert set(FY27.stsl) == {"tft_or_foreign", "no_tft"}
     assert FY27.status == "unverified"
-    with pytest.raises(TableError, match="Scale 3"):
-        payg.withholding(D("1000"), "weekly", payg.TaxProfile(residency="foreign"), FY27)
+
+
+def test_fy2025_26_still_refuses_study_loans():
+    with pytest.raises(TableError, match="Schedule 8"):
+        payg.withholding(D("1000"), "weekly", payg.TaxProfile(study_loan=True), FY26)
+
+
+LOAN = payg.TaxProfile(study_loan=True)
+
+
+@pytest.mark.parametrize("earnings,period,profile,expected", [
+    # Schedule 1 299 + Schedule 8 (0.15 x 1500.99 - 200.5615 = 24.59 -> 25)
+    (D("1500"), "weekly", LOAN, D("324")),
+    (D("3000"), "fortnightly", LOAN, D("648")),
+    # under $1,337 the component is nil
+    (D("1000"), "weekly", LOAN, D("138")),
+    # top band is 10% of all earnings: 1225 + 400
+    (D("4000"), "weekly", LOAN, D("1625")),
+    # no tax-free threshold: Scale 1 409 + 77 (0.15 x 1500.99 - 148.0615)
+    (D("1500"), "weekly", payg.TaxProfile(study_loan=True, tax_free_threshold=False), D("486")),
+    # foreign resident uses the tax-free-threshold column: Scale 3 929 + 260
+    (D("3000"), "weekly", payg.TaxProfile(study_loan=True, residency="foreign"), D("1189")),
+    # no TFN: the flat rate only, no component
+    (D("1000"), "weekly", payg.TaxProfile(study_loan=True, tfn_status="not_provided"), D("470")),
+])
+def test_fy2026_27_study_loan_component(earnings, period, profile, expected):
+    assert payg.withholding(earnings, period, profile, FY27) == expected
+
+
+def test_schedule_8_bands_are_checked_like_schedule_1():
+    with pytest.raises(TableError, match="Schedule 8 no_tft"):
+        parse_table({"financial_year": "x", "effective_from": "2024-07-01",
+                     "effective_to": "2025-06-30", "stsl": {"no_tft": [[100, 0.1, 0]]}})
 
 
 def test_no_table_for_a_date_outside_every_year():

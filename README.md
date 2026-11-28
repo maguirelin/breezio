@@ -39,8 +39,8 @@ previews may use one, and they warn when they do.
 | File | Status | To do before it can pay anyone |
 |---|---|---|
 | FY2024-25 | unverified | Check every coefficient against the ATO's NAT 1004 Schedule 1 |
-| FY2025-26 | unverified | Same, plus the Schedule 8 study loan component |
-| FY2026-27 | unverified | Scales 1 and 2 entered from the ATO; still needs Scales 3, 5 and 6, Schedule 8, the Payday Super base, and golden cases |
+| FY2025-26 | unverified | Same, plus the Schedule 8 study loan component (study loans are refused until then) |
+| FY2026-27 | unverified | Scales 1 to 6 and Schedule 8 entered from the ATO; still needs the Payday Super base and golden cases |
 
 ## Slots
 

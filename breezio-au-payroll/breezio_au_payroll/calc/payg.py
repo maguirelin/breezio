@@ -92,14 +92,35 @@ def withholding(earnings: Decimal, period: str, profile: TaxProfile, table: TaxT
     if scale == "4":
         key = "foreign" if profile.residency == "foreign" else "resident"
         return _floor(_floor(earnings) * table.no_tfn_rates[key])
+    x = weekly_equivalent(earnings, period)
+    total = _to_period(weekly_withholding(x, table.bands(scale)), period)
     if profile.study_loan:
+        total += _to_period(weekly_withholding(x, study_loan_bands(profile, table)), period)
+    return total
+
+
+def study_loan_bands(profile: TaxProfile, table: TaxTable):
+    """Schedule 8: the study and training support loan component.
+
+    Its own coefficients on the same weekly earnings x, rounded to the nearest
+    dollar and converted to the period on their own, then added to the
+    Schedule 1 amount. Foreign residents and anyone claiming the tax-free
+    threshold use one table; residents not claiming it use the other.
+    """
+    key = ("tft_or_foreign" if profile.residency == "foreign" or profile.tax_free_threshold
+           else "no_tft")
+    bands = (table.stsl or {}).get(key)
+    if not bands:
         raise TableError("study and training support loan withholding (Schedule 8) is not entered "
                          f"in the FY{table.financial_year} table yet")
-    y = weekly_withholding(weekly_equivalent(earnings, period), table.bands(scale))
+    return bands
+
+
+def _to_period(weekly: Decimal, period: str) -> Decimal:
     if period == "weekly":
-        return y
+        return weekly
     if period == "fortnightly":
-        return y * 2
+        return weekly * 2
     if period == "monthly":
-        return _nearest_dollar(y * 13 / 3)
-    return y * 13
+        return _nearest_dollar(weekly * 13 / 3)
+    return weekly * 13

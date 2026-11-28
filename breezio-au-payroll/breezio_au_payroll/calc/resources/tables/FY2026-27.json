@@ -3,12 +3,18 @@
   "effective_from": "2026-07-01",
   "effective_to": "2027-06-30",
   "status": "unverified",
-  "source": "Scales 1 and 2 entered on 2026-11-28 from the ATO's Schedule 1 coefficients for payments on or after 1 July 2026 (15% rate), supplied by the user as a screenshot. Still to do before status can be verified: Scale 3 (foreign residents), Scales 5 and 6 (Medicare exemptions), Schedule 8 (study loans), the Payday Super contribution base, and golden cases from the ATO Tax Withheld Calculator in tests/test_golden.py.",
+  "source": "Scales 1-6 entered on 2026-11-28 from the ATO's Schedule 1 coefficients for payments on or after 1 July 2026 (15% rate), supplied by the user as screenshots; Scale 4 (no TFN) rates confirmed as 47% resident and 45% foreign. Schedule 8 (study and training support loans) entered the same day from the user's screenshot. Still to do before status can be verified: the Payday Super contribution base, and golden cases from the ATO Tax Withheld Calculator in tests/test_golden.py.",
   "scales": {
-    "1": [[188, 0.1500, 0.1500], [371, 0.2084, 11.0185], [515, 0.1790, 0.1066], [932, 0.3227, 74.1674], [2246, 0.3200, 71.6508], [3303, 0.3900, 228.8816], [null, 0.4700, 493.1893]],
-    "2": [[362, 0.0000, 0.0000], [538, 0.1500, 54.3462], [673, 0.2500, 108.2135], [721, 0.1700, 54.3473], [865, 0.1790, 60.8377], [1282, 0.3227, 185.1935], [2596, 0.3200, 181.7319], [3653, 0.3900, 363.4627], [null, 0.4700, 655.7704]]
+    "1": [[188, 0.15, 0.15], [371, 0.2084, 11.0185], [515, 0.179, 0.1066], [932, 0.3227, 74.1674], [2246, 0.32, 71.6508], [3303, 0.39, 228.8816], [null, 0.47, 493.1893]],
+    "2": [[362, 0.0, 0.0], [538, 0.15, 54.3462], [673, 0.25, 108.2135], [721, 0.17, 54.3473], [865, 0.179, 60.8377], [1282, 0.3227, 185.1935], [2596, 0.32, 181.7319], [3653, 0.39, 363.4627], [null, 0.47, 655.7704]],
+    "3": [[2596, 0.3, 0.3], [3653, 0.37, 181.7308], [null, 0.45, 474.0385]],
+    "5": [[362, 0.0, 0.0], [721, 0.15, 54.3462], [865, 0.159, 60.8365], [1282, 0.3027, 185.1923], [2596, 0.3, 181.7308], [3653, 0.37, 363.4615], [null, 0.45, 655.7692]],
+    "6": [[362, 0.0, 0.0], [721, 0.15, 54.3462], [865, 0.159, 60.8365], [908, 0.3027, 185.1923], [1135, 0.3527, 230.6135], [1282, 0.3127, 185.1923], [2596, 0.31, 181.7308], [3653, 0.38, 363.4615], [null, 0.46, 655.7692]]
   },
   "no_tfn_rates": {"resident": 0.47, "foreign": 0.45},
-  "stsl": null,
+  "stsl": {
+    "tft_or_foreign": [[1337, 0.00, 0.0000], [2494, 0.15, 200.5615], [3577, 0.17, 250.4527], [null, 0.10, 0.0000]],
+    "no_tft": [[987, 0.00, 0.0000], [2144, 0.15, 148.0615], [2727, 0.17, 190.9527], [null, 0.10, 0.0000]]
+  },
   "super": {"sg_rate": 0.12, "max_contribution_base_quarterly": null}
 }

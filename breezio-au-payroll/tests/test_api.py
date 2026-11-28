@@ -115,11 +115,11 @@ def test_preview_gross_to_net(env):
 
 
 def test_preview_refuses_a_year_without_coefficients(env):
-    item = _employee(env, tfn=VALID_TFN, residency="foreign")   # Scale 3 not entered yet
+    item = _employee(env, tfn=VALID_TFN, study_loan=True)   # FY2025-26 has no Schedule 8
     r = env.api.post(f"{API}/preview", json={
-        "employee_id": item["id"], "payment_date": "2026-07-09", "lines": [{"amount": "2000"}]})
+        "employee_id": item["id"], "payment_date": "2025-08-14", "lines": [{"amount": "2000"}]})
     assert r.status_code == 422
-    assert "Scale" in r.json()["detail"]
+    assert "Schedule 8" in r.json()["detail"]
 
 
 def test_a_role_without_manage_accounting_is_refused(make_env):
@@ -141,3 +141,10 @@ def test_preview_uses_the_fy2026_27_coefficients(env):
         "employee_id": item["id"], "payment_date": "2026-07-09", "lines": [{"amount": "2000"}]})
     assert r.status_code == 200
     assert (r.json()["payg"], r.json()["table_year"]) == ("276", "2026-27")
+
+
+def test_preview_adds_the_study_loan_component(env):
+    item = _employee(env, tfn=VALID_TFN, study_loan=True)
+    r = env.api.post(f"{API}/preview", json={
+        "employee_id": item["id"], "payment_date": "2026-07-09", "lines": [{"amount": "3000"}]})
+    assert r.status_code == 200 and r.json()["payg"] == "648"

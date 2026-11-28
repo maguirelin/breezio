@@ -39,7 +39,7 @@ class TaxTable:
     source: str
     scales: dict[str, tuple[Band, ...]]
     no_tfn_rates: dict[str, Decimal]
-    stsl: dict | None
+    stsl: dict[str, tuple[Band, ...]] | None
     sg_rate: Decimal | None
     max_contribution_base_quarterly: Decimal | None
 
@@ -57,17 +57,22 @@ def _d(value) -> Decimal | None:
     return None if value is None else Decimal(str(value))
 
 
+def _bands(label: str, rows) -> tuple[Band, ...]:
+    bands = tuple(Band(_d(row[0]), _d(row[1]), _d(row[2])) for row in rows)
+    if not bands or bands[-1].below is not None:
+        raise TableError(f"{label} must end with an open band (below = null)")
+    limits = [b.below for b in bands[:-1]]
+    if limits != sorted(limits):
+        raise TableError(f"{label} bands are not in ascending order")
+    return bands
+
+
 def parse_table(data: dict) -> TaxTable:
-    scales = {
-        str(scale): tuple(Band(_d(row[0]), _d(row[1]), _d(row[2])) for row in rows)
-        for scale, rows in (data.get("scales") or {}).items()
-    }
-    for scale, bands in scales.items():
-        if not bands or bands[-1].below is not None:
-            raise TableError(f"Scale {scale} must end with an open band (below = null)")
-        limits = [b.below for b in bands[:-1]]
-        if limits != sorted(limits):
-            raise TableError(f"Scale {scale} bands are not in ascending order")
+    scales = {str(scale): _bands(f"Scale {scale}", rows)
+              for scale, rows in (data.get("scales") or {}).items()}
+    # Schedule 8, keyed "tft_or_foreign" and "no_tft".
+    stsl = {key: _bands(f"Schedule 8 {key}", rows)
+            for key, rows in (data.get("stsl") or {}).items()} or None
     sup = data.get("super") or {}
     return TaxTable(
         financial_year=data["financial_year"],
@@ -77,7 +82,7 @@ def parse_table(data: dict) -> TaxTable:
         source=data.get("source", ""),
         scales=scales,
         no_tfn_rates={k: Decimal(str(v)) for k, v in (data.get("no_tfn_rates") or {}).items()},
-        stsl=data.get("stsl"),
+        stsl=stsl,
         sg_rate=_d(sup.get("sg_rate")),
         max_contribution_base_quarterly=_d(sup.get("max_contribution_base_quarterly")),
     )
