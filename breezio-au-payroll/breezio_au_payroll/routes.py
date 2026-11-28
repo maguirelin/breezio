@@ -117,7 +117,9 @@ def serialize_settings(s: PayrollSettings | None) -> dict:
     return {"configured": True, "payer_name": s.payer_name, "abn": s.abn, "branch": s.branch,
             "bms_id": s.bms_id, "default_pay_frequency": s.default_pay_frequency,
             "gl_accounts": s.gl_accounts or {},
-            **{f: getattr(s, f) for f in ABA_FIELDS}}
+            "aba_bank_code": s.aba_bank_code, "aba_user_name": s.aba_user_name,
+            "aba_user_id": s.aba_user_id, "aba_bsb": s.aba_bsb,
+            "aba_account_number": s.aba_account_number, "aba_account_name": s.aba_account_name}
 
 
 def serialize_pay_item(p: PayItem) -> dict:
@@ -443,19 +445,28 @@ SLIP_MONEY = ("gross", "taxable_gross", "payg", "deductions", "salary_sacrifice_
               "salary_sacrifice_other", "net", "ote", "super_guarantee")
 
 
+def _slip_money(slip: Payslip) -> dict:
+    """The payslip's money fields, named one by one."""
+    return {"gross": slip.gross, "taxable_gross": slip.taxable_gross, "payg": slip.payg,
+            "deductions": slip.deductions, "salary_sacrifice_super": slip.salary_sacrifice_super,
+            "salary_sacrifice_other": slip.salary_sacrifice_other, "net": slip.net, "ote": slip.ote,
+            "super_guarantee": slip.super_guarantee}
+
+
 def serialize_slip(slip: Payslip, lines: list[PayslipLine] | None = None) -> dict:
     out = {"id": str(slip.id), "employee_id": str(slip.employee_id), "name": slip.snapshot.get("name", ""),
            "snapshot": slip.snapshot, "error": slip.error, "warnings": slip.warnings or [],
            "annual_leave_hours": _hours(slip.annual_leave_hours),
            "personal_leave_hours": _hours(slip.personal_leave_hours),
-           **{f: _d(getattr(slip, f)) for f in SLIP_MONEY}}
+           **{f: _d(v) for f, v in _slip_money(slip).items()}}
     if lines is not None:
         out["lines"] = [serialize_line(l) for l in lines]
     return out
 
 
 def serialize_run(run: PayRun, slips: list[Payslip]) -> dict:
-    totals = {f: _d(sum((Decimal(getattr(s, f) or 0) for s in slips), Decimal("0"))) for f in SLIP_MONEY}
+    money = [_slip_money(s) for s in slips]
+    totals = {f: _d(sum((Decimal(m[f] or 0) for m in money), Decimal("0"))) for f in SLIP_MONEY}
     return {"id": str(run.id), "period": run.period, "period_start": run.period_start.isoformat(),
             "period_end": run.period_end.isoformat(), "payment_date": run.payment_date.isoformat(),
             "status": run.status, "table_year": run.table_year, "table_status": run.table_status,
@@ -622,9 +633,7 @@ async def _journal_inputs(session: AsyncSession, run: PayRun) -> list[dict]:
         lines = await payrun.lines_of(session, slip)
         out.append({"lines": [{"category": l.category, "amount": Decimal(l.amount),
                                "gl_account": l.gl_account} for l in lines],
-                    **{f: Decimal(getattr(slip, f) or 0) for f in
-                       ("payg", "super_guarantee", "salary_sacrifice_super",
-                        "salary_sacrifice_other", "deductions", "net")}})
+                    **{f: Decimal(v or 0) for f, v in _slip_money(slip).items()}})
     return out
 
 

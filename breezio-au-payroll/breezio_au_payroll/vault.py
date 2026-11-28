@@ -51,9 +51,9 @@ def installation_key(data_dir: Path | None = None) -> bytes:
         return key
     path.parent.mkdir(parents=True, exist_ok=True)
     key = AESGCM.generate_key(bit_length=256)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(key)
+    path.touch(mode=0o600, exist_ok=False)   # fails if another process made it first
+    path.chmod(0o600)
+    path.write_bytes(key)
     return key
 
 
