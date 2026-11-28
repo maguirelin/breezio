@@ -114,7 +114,7 @@ def test_finalise_post_and_download(env, verified):
     url = _create(env)
     assert env.post(f"{url}/finalise").headers.get("HX-Redirect") == url
     page = env.get(url).text
-    assert "badge--final" in page and "Post to ledger" in page and "Ledger journal" in page
+    assert "badge--approved" in page and "Post to ledger" in page and "Ledger journal" in page
     assert env.post(f"{url}/post").headers.get("HX-Redirect") == url
     assert "je:1" in env.get(url).text
     aba = env.get(f"{url}/aba")

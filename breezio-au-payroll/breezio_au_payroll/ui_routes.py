@@ -163,7 +163,7 @@ def setup_ui_routes(app) -> None:
 # ── pay runs ──────────────────────────────────────────────────────────────────
 
 RUNS_API = "/api/payroll/pay-runs"
-RUN_BADGE = {"draft": "badge--draft", "finalised": "badge--final", "posted": "badge--booked",
+RUN_BADGE = {"draft": "badge--draft", "finalised": "badge--approved", "posted": "badge--booked",
              "paid": "badge--paid", "discarded": "badge--void"}
 RUN_ACTIONS = {  # status: [(action, label, primary)]
     "draft": [("finalise", "Finalise", True), ("discard", "Discard", False)],
