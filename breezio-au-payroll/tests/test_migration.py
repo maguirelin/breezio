@@ -76,3 +76,18 @@ def test_0_3_0_adds_columns_to_shipped_tables_and_keeps_rows(tmp_path):
     with engine.begin() as conn:
         row = conn.execute(sa.text("SELECT first_name, employment_category FROM aupay_employee")).one()
     assert tuple(row) == ("Jo", "permanent")
+
+
+def test_0_3_0_adds_the_payslip_name_column(tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "aupay_003", MIGRATION.with_name("aupay_003_payslip_name.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'm3.db'}")
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE aupay_pay_item (id VARCHAR(36) PRIMARY KEY, name VARCHAR(200))"))
+    for _ in range(2):   # a second start changes nothing
+        with engine.begin() as conn:
+            module.op = Operations(MigrationContext.configure(conn))
+            module.upgrade()
+    assert "payslip_name" in {c["name"] for c in sa.inspect(engine).get_columns("aupay_pay_item")}

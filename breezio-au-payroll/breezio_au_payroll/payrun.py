@@ -109,7 +109,8 @@ def line_from_item(item: PayItem, e: Employee, period: str, *, hours=ZERO, amoun
             amount = _cents(hours * rate)
     if item.leave_type == "lwop":
         amount = ZERO        # recorded as hours: a salary shrinks, an hourly employee is not paid
-    return {"code": item.code, "name": item.name, "category": item.category, "hours": hours,
+    return {"code": item.code, "name": item.payslip_name or item.name, "category": item.category,
+            "hours": hours,
             "rate": rate, "amount": _cents(amount), "taxable": item.taxable, "is_ote": item.is_ote,
             "gl_account": item.gl_account or "", "pay_item_id": item.id, "kind": item.kind,
             "leave_type": item.leave_type or "", "super_type": item.super_type or "",

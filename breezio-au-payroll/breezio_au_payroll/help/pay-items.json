@@ -1,0 +1,56 @@
+{
+  "id": "breezio-au-payroll.pay-items",
+  "title": "Set up pay items",
+  "summary": "Pay items are the earnings, deductions, super and employer expenses a pay run can use, with how each is worked out, taxed, reported and posted.",
+  "keywords": [
+    "payroll",
+    "pay item",
+    "deduction",
+    "allowance",
+    "overtime",
+    "super",
+    "expense",
+    "salary sacrifice"
+  ],
+  "routes": [
+    "/payroll/pay-items"
+  ],
+  "permission": "manage_accounting",
+  "order": 3,
+  "steps": [
+    {
+      "text": "Open Payroll, then Pay items. The tabs follow the usual payroll set: Wages and salary (base salary and hourly, overtime 1.5x and 2x, leave pay and loading, bonuses and commission, allowances, back pay, unused leave), Superannuation (guarantee, salary sacrifice, employee additional and spouse from net pay, employer additional, productivity and redundancy), Deductions (advance repayment, employee purchase, one-time deduction, union fee), Expenses (WorkCover) and Tax (the PAYG payables account and the tax tables).",
+      "labels": {},
+      "image": null,
+      "capture": {
+        "route": "/payroll/pay-items",
+        "selector": "main",
+        "actions": []
+      }
+    },
+    {
+      "text": "To add one, open its tab and fill in the create form: a code, the pay item name, the name for the pay slip, and the ATO reporting category. Items marked \"To be assigned\" need a category before lodging STP. A deduction, super or expense can be a fixed amount or a percentage.",
+      "labels": {},
+      "image": null,
+      "capture": {
+        "route": "/payroll/pay-items",
+        "selector": "main",
+        "actions": []
+      }
+    },
+    {
+      "text": "Click a pay item to change it, or archive it so it is no longer offered. Base pay, PAYG withholding and the super guarantee are worked out automatically: only their name, accounts and STP sub-type can change. Allocate items to employees on their Salary and wages, Deductions, Superannuation and Expenses tabs.",
+      "labels": {},
+      "image": null,
+      "capture": {
+        "route": "/payroll/pay-items",
+        "selector": "main",
+        "actions": []
+      }
+    }
+  ],
+  "related": [
+    "breezio-au-payroll.overview",
+    "breezio-au-payroll.pay-runs"
+  ]
+}

@@ -1,6 +1,6 @@
 # Breezio AU Payroll (`breezio-au-payroll`)
 
-Australian payroll for Celerp, version 0.3.0:
+Australian payroll for Celerp, version 0.3.1:
 
 - employees, with a page per area like a desktop payroll package: employment
   details, salary and wages, leave, deductions, superannuation, expenses,

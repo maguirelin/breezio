@@ -378,3 +378,17 @@ def test_under_18s_get_super_only_over_30_hours_a_week(hours, owed):
     lines = [pay.PayLine("BASE", "gross", D("600"), hours=hours)]
     r = pay.calculate(lines, period="weekly", profile=RESIDENT, employment_basis="C", table=FY27, age=17)
     assert (r.super_guarantee.guarantee > 0) is owed
+
+
+def test_employee_and_spouse_super_come_out_of_net_pay_and_employer_super_does_not():
+    lines = [pay.PayLine("BASE", "gross", D("2000"), hours=D("76")),
+             pay.PayLine("EADD", "not_reportable", D("50"), is_ote=False, kind="super",
+                         super_type="employee_additional"),
+             pay.PayLine("SPOUSE", "not_reportable", D("25"), is_ote=False, kind="super", super_type="spouse"),
+             pay.PayLine("PROD", "unassigned", D("30"), is_ote=False, kind="super", super_type="productivity"),
+             pay.PayLine("RED", "unassigned", D("20"), is_ote=False, kind="super", super_type="redundancy")]
+    r = pay.calculate(lines, period="fortnightly", profile=RESIDENT, employment_basis="F", table=FY27)
+    assert r.taxable_gross == D("2000.00")               # after-tax: no change to taxable pay
+    assert r.deductions == D("75.00")
+    assert r.net == r.gross - r.payg - D("75.00")
+    assert r.employer_super_extra == D("50.00")          # productivity + redundancy

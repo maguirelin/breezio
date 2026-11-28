@@ -329,3 +329,116 @@ def test_archive_and_restore_from_the_page(env):
     assert "is archived" in env.get(f"/payroll/employees/{eid}").text
     env.post(f"/payroll/employees/{eid}/restore")
     assert env.rows("aupay_employee")[0]["archived_at"] is None
+
+
+# ── pay item settings ──
+
+NEW_ITEM = {"code": "wcomp", "name": "Workers compensation", "kind": "expense", "category": "expense",
+            "stp_subtype": "", "wage_basis": "hourly", "rate_multiplier": "1", "leave_type": "",
+            "super_type": "", "calc_method": "percent", "default_amount": "", "default_percent": "2",
+            "taxable__shown": "1", "is_ote__shown": "1", "gl_account": "6130", "liability_account": "2196"}
+
+
+TYPICAL = {
+    "wage": ["Advance", "Annual Leave Loading", "Annual Leave Pay", "Back Pay", "Base Hourly", "Base Salary",
+             "Bonus", "Car Allowance", "CDEP Payments", "Christmas Bonus", "Commission",
+             "Leave Without Pay", "Long Service Leave", "Overtime (1.5x)", "Overtime (2x)",
+             "Personal Leave Pay", "Travel Allowance", "Unused Annual Leave", "Unused Long Service Leave"],
+    "super": ["Employee Additional", "Employer Additional", "Productivity Superannuation",
+              "Redundancy Superannuation", "Salary Sacrifice", "Spouse", "Superannuation Guarantee"],
+    "deduction": ["Advance Repayment", "Employee Purchase", "One-Time Deduction", "Union Fee"],
+    "expense": ["WorkCover"],
+}
+
+
+def test_pay_items_page_lists_the_typical_items_by_type(env):
+    page = env.get("/payroll/pay-items").text                  # opens on Wages and salary
+    for name in TYPICAL["wage"]:
+        assert f">{name}</a>" in page, name
+    assert "PAYG Withholding" not in page and "Create wage pay item" in page
+    assert "Hourly (x1.5)" in page and ">Pay basis<" in page and "ATO reporting category" in page
+    for kind in ("super", "deduction", "expense"):
+        tab = env.get(f"/payroll/pay-items?kind={kind}").text
+        for name in TYPICAL[kind]:
+            assert f">{name}</a>" in tab, name
+    supers = env.get("/payroll/pay-items?kind=super").text
+    assert "Employee additional (deduction)" in supers and "Productivity (expense)" in supers
+    assert "Create super pay item" in supers
+
+
+def test_tax_tab_sets_the_payg_payables_account(env):
+    page = env.get("/payroll/pay-items?kind=tax").text
+    assert "Linked payables account" in page and "Tax table revision date: 2026-07-01" in page
+    payg = {i["code"]: i for i in env.api.get("/api/payroll/pay-items").json()["items"]}["PAYG"]
+    r = env.post(f"/payroll/pay-items/{payg['id']}/save", data={"liability_account": "2141"})
+    assert r.status_code == 200, r.headers
+    assert env.api.get(f"/api/payroll/pay-items/{payg['id']}").json()["liability_account"] == "2141"
+
+
+def test_name_for_pay_slip(env):
+    url = env.post("/payroll/pay-items/create", data={**NEW_ITEM, "payslip_name": "WorkCover levy"}
+                   ).headers["HX-Redirect"]
+    assert "WorkCover levy" in env.get("/payroll/pay-items?kind=expense").text
+    assert 'value="WorkCover levy"' in env.get(url).text
+
+
+def test_create_a_pay_item_from_the_form(env):
+    r = env.post("/payroll/pay-items/create", data=NEW_ITEM)
+    assert r.status_code == 200, r.headers
+    url = r.headers["HX-Redirect"]
+    page = env.get(url).text
+    assert "Workers compensation (WCOMP)" in page
+    [row] = env.rows("aupay_pay_item", code="WCOMP")
+    assert (row["kind"], row["calc_method"], str(row["default_percent"])) == ("expense", "percent", "2.0000")
+    assert (row["taxable"], row["is_ote"], row["gl_account"]) == (False, False, "6130")
+    listing = env.get("/payroll/pay-items?kind=expense").text
+    assert "Workers compensation" in listing and "Percent (2%)" in listing
+
+
+def test_a_duplicate_code_is_refused_with_the_reason(env):
+    env.post("/payroll/pay-items/create", data=NEW_ITEM)
+    r = env.post("/payroll/pay-items/create", data=NEW_ITEM)
+    assert r.status_code == 409 and "already exists" in r.headers["HX-Trigger"]
+    r = env.post("/payroll/pay-items/create", data={**NEW_ITEM, "code": "WORKCOVER"})
+    assert r.status_code == 409      # the starter WorkCover item already uses that code
+
+
+def test_edit_a_pay_item(env):
+    url = env.post("/payroll/pay-items/create", data=NEW_ITEM).headers["HX-Redirect"]
+    item_id = url.rsplit("/", 1)[1]
+    r = env.post(f"{url}/save", data={**{k: v for k, v in NEW_ITEM.items() if k != "code"},
+                                      "default_percent": "2.5", "name": "Workers comp"})
+    assert r.status_code == 200 and "Saved Workers comp" in r.headers["HX-Trigger"]
+    assert 'value="2.5"' in r.text
+    assert env.api.get(f"/api/payroll/pay-items/{item_id}").json()["default_percent"] == 2.5
+
+
+def test_automatic_items_only_change_name_and_accounts(env):
+    items = {i["code"]: i for i in env.api.get("/api/payroll/pay-items").json()["items"]}
+    sg = items["SG"]
+    page = env.get(f"/payroll/pay-items/{sg['id']}").text
+    assert "Calculated automatically for every employee" in page and ">Archive<" not in page
+    r = env.post(f"/payroll/pay-items/{sg['id']}/save",
+                 data={"name": "Super guarantee", "gl_account": "6111", "liability_account": "",
+                       "stp_subtype": "", "kind": "wage"})
+    assert r.status_code == 200
+    item = env.api.get(f"/api/payroll/pay-items/{sg['id']}").json()
+    assert (item["name"], item["gl_account"], item["kind"]) == ("Super guarantee", "6111", "super")
+    assert env.api.patch(f"/api/payroll/pay-items/{sg['id']}", json={"kind": "wage"}).status_code == 409
+    assert env.api.post(f"/api/payroll/pay-items/{sg['id']}/archive").status_code == 409
+
+
+def test_archive_and_restore_a_pay_item(env):
+    url = env.post("/payroll/pay-items/create", data=NEW_ITEM).headers["HX-Redirect"]
+    assert env.post(f"{url}/archive").headers["HX-Redirect"] == url
+    assert "is archived" in env.get(url).text
+    assert "Workers compensation" not in env.get("/payroll/pay-items?kind=expense").text
+    assert "Workers compensation" in env.get("/payroll/pay-items?kind=expense&show=archived").text
+    env.post(f"{url}/restore")
+    assert "Workers compensation" in env.get("/payroll/pay-items?kind=expense").text
+
+
+def test_unreachable_api_on_the_pay_items_page_says_so(env):
+    env.inject["/api/payroll/pay-items"] = "raise"
+    r = env.get("/payroll/pay-items")
+    assert "could not be loaded" in r.text and "New pay item" not in r.text

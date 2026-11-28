@@ -24,7 +24,7 @@ from celerp.db import get_session
 from celerp.services.auth import get_current_company_id, get_current_user
 from celerp.services.permissions import require_permission
 
-from breezio_au_payroll import aba, balances, defaults, journal, ledger, payrun, payslip_pdf, vault
+from breezio_au_payroll import aba, balances, defaults, journal, payrun, payslip_pdf, vault
 from breezio_au_payroll.calc import pay as pay_calc
 from breezio_au_payroll.calc.payg import PERIODS
 from breezio_au_payroll.calc.tables import TableError, load_tables, table_for
@@ -135,14 +135,16 @@ def serialize_settings(s: PayrollSettings | None) -> dict:
 
 
 def serialize_pay_item(p: PayItem) -> dict:
-    return {"id": str(p.id), "code": p.code, "name": p.name, "category": p.category,
+    return {"id": str(p.id), "code": p.code, "name": p.name, "payslip_name": p.payslip_name,
+            "category": p.category,
             "stp_subtype": p.stp_subtype, "taxable": p.taxable, "is_ote": p.is_ote,
             "gl_account": p.gl_account, "kind": p.kind, "wage_basis": p.wage_basis,
             "rate_multiplier": float(p.rate_multiplier or 1), "leave_type": p.leave_type,
             "super_type": p.super_type, "calc_method": p.calc_method,
             "default_amount": float(p.default_amount or 0),
             "default_percent": float(p.default_percent or 0),
-            "liability_account": p.liability_account, "archived": p.archived_at is not None}
+            "liability_account": p.liability_account, "archived": p.archived_at is not None,
+            "system": p.code in defaults.SYSTEM_CODES}
 
 
 # ── payloads ──────────────────────────────────────────────────────────────────
@@ -204,6 +206,7 @@ class EmployeeIn(BaseModel):
 class PayItemIn(BaseModel):
     code: str = Field(min_length=1, max_length=30)
     name: str = Field(min_length=1, max_length=200)
+    payslip_name: str = Field(default="", max_length=200)
     category: str = "gross"
     stp_subtype: str = Field(default="", max_length=10)
     taxable: bool = True
@@ -438,12 +441,13 @@ async def restore_employee(employee_id: str, company_id=Depends(get_current_comp
 
 
 @router.get("/pay-items")
-async def list_pay_items(company_id=Depends(get_current_company_id),
+async def list_pay_items(show: str | None = None, company_id=Depends(get_current_company_id),
                          session: AsyncSession = Depends(get_session)):
     await defaults.ensure_default_items(session, company_id)
     await session.commit()
+    archived = PayItem.archived_at.is_not(None) if show == "archived" else PayItem.archived_at.is_(None)
     rows = (await session.execute(select(PayItem).where(
-        PayItem.company_id == company_id, PayItem.archived_at.is_(None)).order_by(PayItem.code))).scalars()
+        PayItem.company_id == company_id, archived).order_by(PayItem.code))).scalars()
     items = [serialize_pay_item(p) for p in rows]
     return {"items": items, "total": len(items)}
 
@@ -452,6 +456,7 @@ async def list_pay_items(company_id=Depends(get_current_company_id),
 async def create_pay_item(body: PayItemIn, company_id=Depends(get_current_company_id),
                           session: AsyncSession = Depends(get_session)):
     _check_pay_item(body.model_dump())
+    await defaults.ensure_default_items(session, company_id)   # a new code never takes a starter's
     exists = (await session.execute(select(PayItem.id).where(
         PayItem.company_id == company_id, PayItem.code == body.code))).first()
     if exists:
@@ -460,6 +465,17 @@ async def create_pay_item(body: PayItemIn, company_id=Depends(get_current_compan
     session.add(p)
     await session.commit()
     return serialize_pay_item(p)
+
+
+@router.get("/tax-tables")
+async def tax_tables():
+    """The shipped tax tables: which years they cover and whether they are verified."""
+    return {"items": [{"financial_year": t.financial_year, "effective_from": t.effective_from.isoformat(),
+                       "effective_to": t.effective_to.isoformat(), "status": t.status,
+                       "sg_rate": str(t.sg_rate) if t.sg_rate is not None else None,
+                       "max_contribution_base": (str(t.max_contribution_base)
+                                                 if t.max_contribution_base is not None else None),
+                       "base_period": t.base_period} for t in TABLES]}
 
 
 @router.post("/preview")
@@ -498,11 +514,27 @@ async def _pay_item(session: AsyncSession, company_id, item_id: str) -> PayItem:
     return item
 
 
+@router.get("/pay-items/{item_id}")
+async def get_pay_item(item_id: str, company_id=Depends(get_current_company_id),
+                       session: AsyncSession = Depends(get_session)):
+    return serialize_pay_item(await _pay_item(session, company_id, item_id))
+
+
 @router.patch("/pay-items/{item_id}")
 async def patch_pay_item(item_id: str, body: dict, company_id=Depends(get_current_company_id),
                          session: AsyncSession = Depends(get_session)):
     item = await _pay_item(session, company_id, item_id)
     allowed = set(PayItemIn.model_fields) - {"code"}
+    if item.code in defaults.SYSTEM_CODES:
+        # Base pay, PAYG and the super guarantee are worked out by the module: only
+        # their name, accounts and STP sub-type may change.
+        allowed = {"name", "payslip_name", "gl_account", "liability_account", "stp_subtype"}
+        locked = sorted(set(body) - allowed - {k for k, v in body.items()
+                                                if v == serialize_pay_item(item).get(k)})
+        if locked:
+            raise HTTPException(409, f"{item.name} is calculated automatically; only its name, "
+                                     f"accounts and STP sub-type can change (not {', '.join(locked)})")
+        body = {k: v for k, v in body.items() if k in allowed}
     unknown = set(body) - allowed
     if unknown:
         raise HTTPException(422, f"Unknown fields: {', '.join(sorted(unknown))}")
@@ -518,9 +550,19 @@ async def patch_pay_item(item_id: str, body: dict, company_id=Depends(get_curren
 async def archive_pay_item(item_id: str, company_id=Depends(get_current_company_id),
                            session: AsyncSession = Depends(get_session)):
     item = await _pay_item(session, company_id, item_id)
-    if item.code in (defaults.BASE_SALARY, defaults.BASE_HOURLY):
-        raise HTTPException(409, "Base pay items are every employee's base pay and cannot be archived")
+    if item.code in defaults.SYSTEM_CODES:
+        raise HTTPException(409, f"{item.name} is calculated automatically for every employee "
+                                 "and cannot be archived")
     item.archived_at = item.archived_at or datetime.now(timezone.utc)
+    await session.commit()
+    return serialize_pay_item(item)
+
+
+@router.post("/pay-items/{item_id}/restore")
+async def restore_pay_item(item_id: str, company_id=Depends(get_current_company_id),
+                           session: AsyncSession = Depends(get_session)):
+    item = await _pay_item(session, company_id, item_id)
+    item.archived_at = None
     await session.commit()
     return serialize_pay_item(item)
 
@@ -972,21 +1014,48 @@ async def _journal_inputs(session: AsyncSession, run: PayRun) -> list[dict]:
         employee = await session.get(Employee, slip.employee_id)
         out.append({"lines": [{"category": l.category, "amount": Decimal(l.amount or 0),
                                "gl_account": l.gl_account, "kind": l.kind or "wage",
+                               "super_type": l.super_type,
                                "liability_account": l.liability_account} for l in lines],
                     "wage_account": employee.wage_gl_account if employee else "",
                     **{f: Decimal(v or 0) for f, v in _slip_money(slip).items()}})
     return out
 
 
+async def _account_codes(session: AsyncSession, company_id) -> dict[str, str]:
+    """{purpose: code}: the defaults, the company's choices in settings, and the
+    accounts set on the PAYG withholding and super guarantee pay items."""
+    settings = await _settings(session, company_id)
+    codes = journal.account_codes(settings.gl_accounts if settings else None)
+    items = {i.code: i for i in (await session.execute(select(PayItem).where(
+        PayItem.company_id == company_id, PayItem.code.in_(("PAYG", "SG"))))).scalars()}
+    if items.get("PAYG") and items["PAYG"].liability_account:
+        codes["paygw_payable"] = items["PAYG"].liability_account
+    if items.get("SG") and items["SG"].gl_account:
+        codes["super_expense"] = items["SG"].gl_account
+    if items.get("SG") and items["SG"].liability_account:
+        codes["super_payable"] = items["SG"].liability_account
+    return codes
+
+
 @router.get("/pay-runs/{run_id}/journal")
 async def preview_journal(run_id: str, company_id=Depends(get_current_company_id),
                           session: AsyncSession = Depends(get_session)):
-    """The journal this run posts (or posted), without posting it."""
+    """The journal this run posts (or posted), without posting it.
+
+    The pay run page posts it: in Celerp's desktop app only the page side can
+    reach the accounting API, so this returns everything posting needs - the
+    entries, the idempotency token, and which accounts are default purposes
+    (created when missing) and which must already exist."""
     run = await _run(session, company_id, run_id)
-    settings = await _settings(session, company_id)
-    codes = journal.account_codes(settings.gl_accounts if settings else None)
+    codes = await _account_codes(session, company_id)
     postings = journal.pay_run_postings(await _journal_inputs(session, run), codes)
+    used = {p.account for p in postings}
+    defaults_used = {purpose: code for purpose, code in codes.items()
+                     if code in used and code == journal.DEFAULT_ACCOUNTS[purpose][0]}
     return {"date": run.payment_date.isoformat(), "memo": _memo(run),
+            "token": f"aupay:payrun:{run.id}", "status": run.status, "journal_id": run.journal_id,
+            "default_accounts": defaults_used,
+            "required_accounts": sorted(used - set(defaults_used.values())),
             "entries": [{"account": p.account, "debit": _d(p.debit), "credit": _d(p.credit)}
                         for p in postings]}
 
@@ -996,28 +1065,20 @@ def _memo(run: PayRun) -> str:
             f"paid {run.payment_date.isoformat()}")
 
 
-@router.post("/pay-runs/{run_id}/post")
-async def post_pay_run(run_id: str, request: Request, company_id=Depends(get_current_company_id),
-                       session: AsyncSession = Depends(get_session)):
-    """Post the finalised run's journal to Celerp's general ledger."""
+class PostedIn(BaseModel):
+    journal_id: str = Field(min_length=1, max_length=200)
+
+
+@router.post("/pay-runs/{run_id}/posted")
+async def mark_posted(run_id: str, body: PostedIn, company_id=Depends(get_current_company_id),
+                      session: AsyncSession = Depends(get_session)):
+    """Record the Celerp journal the pay run page posted for this run."""
     run = await _run(session, company_id, run_id)
     if run.status in ("posted", "paid"):
         return await _detail(session, run)
     if run.status != "finalised":
         raise HTTPException(409, "Finalise the pay run before posting it")
-    settings = await _settings(session, company_id)
-    codes = journal.account_codes(settings.gl_accounts if settings else None)
-    inputs = await _journal_inputs(session, run)
-    postings = journal.pay_run_postings(inputs, codes)
-    used = {p.account for p in postings}
-    used_codes = {purpose: code for purpose, code in codes.items() if code in used}
-    try:
-        await ledger.prepare_accounts(request, used_codes, used - set(used_codes.values()))
-        run.journal_id = await ledger.post_journal(
-            request, date=run.payment_date.isoformat(), memo=_memo(run),
-            token=f"aupay:payrun:{run.id}", postings=postings)
-    except ledger.LedgerError as exc:
-        raise HTTPException(exc.status if exc.status >= 400 else 502, exc.detail) from None
+    run.journal_id = body.journal_id
     run.status = "posted"
     run.posted_at = datetime.now(timezone.utc)
     await session.commit()

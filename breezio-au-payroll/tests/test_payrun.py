@@ -39,6 +39,12 @@ def _employee(env, **kw):
     return r.json()
 
 
+def _post(env, run_id):
+    """Post to the ledger the way the pay run page does (the only side that can
+    reach Celerp accounting in the desktop app)."""
+    return env.post(f"/payroll/pay-runs/{run_id}/post")
+
+
 def _run(env, **kw):
     r = env.api.post(f"{API}/pay-runs", json={**RUN, **kw})
     assert r.status_code == 201, r.text
@@ -133,11 +139,13 @@ def test_journal_balances_and_posts_once(env, verified):
         ("2170", "0.00", "2380.00"), ("2190", "0.00", "50.00")}
 
     assert env.api.post(f"{API}/pay-runs/{run['id']}/mark-paid").status_code == 409
-    r = env.api.post(f"{API}/pay-runs/{run['id']}/post")
-    assert r.status_code == 200, r.text
-    assert r.json()["status"] == "posted" and r.json()["journal_id"] == "je:1"
+    r = _post(env, run["id"])
+    assert r.headers.get("HX-Redirect") == f"/payroll/pay-runs/{run['id']}", r.headers
+    posted = env.api.get(f"{API}/pay-runs/{run['id']}").json()
+    assert posted["status"] == "posted" and posted["journal_id"] == "je:1"
     assert sorted(env.ledger["created"]) == ["2160", "2170", "2190", "6100", "6110"]
-    assert env.api.post(f"{API}/pay-runs/{run['id']}/post").json()["journal_id"] == "je:1"
+    _post(env, run["id"])
+    assert env.api.get(f"{API}/pay-runs/{run['id']}").json()["journal_id"] == "je:1"
     assert len(env.ledger["journals"]) == 1
     assert env.api.post(f"{API}/pay-runs/{run['id']}/mark-paid").json()["status"] == "paid"
 
@@ -145,7 +153,8 @@ def test_journal_balances_and_posts_once(env, verified):
 def test_posting_needs_a_finalised_run(env):
     _employee(env)
     run = _run(env)
-    assert env.api.post(f"{API}/pay-runs/{run['id']}/post").status_code == 409
+    assert _post(env, run["id"]).status_code == 409
+    assert env.api.post(f"{API}/pay-runs/{run['id']}/posted", json={"journal_id": "x"}).status_code == 409
     assert env.ledger["journals"] == {}
 
 
@@ -154,8 +163,8 @@ def test_posting_says_so_when_accounting_is_unreachable(env, verified):
     run = _run(env)
     env.api.post(f"{API}/pay-runs/{run['id']}/finalise")
     env.inject["/accounting"] = "raise"
-    r = env.api.post(f"{API}/pay-runs/{run['id']}/post")
-    assert r.status_code == 503 and "accounting" in r.json()["detail"]
+    r = _post(env, run["id"])
+    assert r.status_code == 503 and "accounting" in r.headers["HX-Trigger"]
     assert env.api.get(f"{API}/pay-runs/{run['id']}").json()["status"] == "finalised"
 
 
@@ -164,8 +173,8 @@ def test_a_custom_account_must_already_exist(env, verified):
     _employee(env)
     run = _run(env)
     env.api.post(f"{API}/pay-runs/{run['id']}/finalise")
-    r = env.api.post(f"{API}/pay-runs/{run['id']}/post")
-    assert r.status_code == 422 and "6999" in r.json()["detail"]
+    r = _post(env, run["id"])
+    assert r.status_code == 422 and "6999" in r.headers["HX-Trigger"]
 
 
 def test_super_stops_at_the_annual_base_across_runs(env, verified):
@@ -311,8 +320,9 @@ def test_employer_costs_are_journalled(env, verified):
                for e in env.api.get(f"{API}/pay-runs/{run['id']}/journal").json()["entries"]}
     assert ("6120", "60.80", "0.00") in entries and ("2195", "0.00", "60.80") in entries
     assert ("6110", "464.80", "0.00") in entries and ("2160", "0.00", "464.80") in entries
-    r = env.api.post(f"{API}/pay-runs/{run['id']}/post")
-    assert r.status_code == 200, r.text
+    r = _post(env, run["id"])
+    assert r.headers.get("HX-Redirect") == f"/payroll/pay-runs/{run['id']}", r.headers
+    assert env.api.get(f"{API}/pay-runs/{run['id']}").json()["status"] == "posted"
 
 
 def test_leave_balance_follows_finalised_runs_and_adjustments(env, verified):
@@ -340,3 +350,26 @@ def test_opening_pay_history_counts_toward_the_super_cap(env, verified):
     assert run["payslips"][0]["super_guarantee"] == "0.00"
     ytd = env.api.get(f"{API}/employees/{e['id']}/pay-history", params={"month": "2026-07-01"}).json()
     assert ytd["year_to_date"]["gross"] == "270830.00"
+
+
+def test_the_api_side_never_calls_celerp_itself():
+    """In Celerp's desktop app the API process is not told the API's address, so
+    a call to Celerp from inside the payroll API cannot connect ("Celerp accounting
+    could not be reached"). Every call to Celerp belongs on the page side."""
+    import breezio_au_payroll.routes as api_module
+    from pathlib import Path
+    assert "api_request" not in Path(api_module.__file__).read_text()
+    assert "import ledger" not in Path(api_module.__file__).read_text()
+
+
+def test_the_payg_and_super_items_choose_their_accounts(env, verified):
+    items = {i["code"]: i for i in env.api.get(f"{API}/pay-items").json()["items"]}
+    env.api.patch(f"{API}/pay-items/{items['PAYG']['id']}", json={"liability_account": "2141"})
+    env.ledger["chart"]["2141"] = {"code": "2141", "name": "PAYG Withholding Payable"}
+    _employee(env)
+    run = _run(env)
+    env.api.post(f"{API}/pay-runs/{run['id']}/finalise")
+    info = env.api.get(f"{API}/pay-runs/{run['id']}/journal").json()
+    assert ("2141", "0.00", "610.00") in {(e["account"], e["debit"], e["credit"]) for e in info["entries"]}
+    assert "2141" in info["required_accounts"]
+    assert _post(env, run["id"]).headers.get("HX-Redirect")

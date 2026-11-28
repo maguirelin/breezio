@@ -75,6 +75,8 @@ def pay_run_postings(payslips: list[dict], codes: dict[str, str]) -> list[Postin
                 credits[line.get("liability_account") or codes["deductions_payable"]] += amount
             elif line["category"] == "salary_sacrifice_other":
                 credits[line.get("liability_account") or codes["deductions_payable"]] += amount
+            elif kind == "super" and line.get("super_type") in ("employee_additional", "spouse"):
+                credits[codes["super_payable"]] += amount   # taken from net pay, owed to the fund
             elif kind == "expense":
                 debits[line.get("gl_account") or codes["payroll_expenses"]] += amount
                 credits[line.get("liability_account") or codes["expenses_payable"]] += amount

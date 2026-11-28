@@ -49,7 +49,8 @@ TFN_STATUS = {"provided": "Provided", "applied": "Applied for (111111111)",
 
 # STP Phase 2 disaggregation categories a pay item reports under.
 PAY_ITEM_CATEGORIES = {
-    "gross": "Gross (ordinary time)", "overtime": "Overtime",
+    "unassigned": "To be assigned", "not_reportable": "Not reportable",
+    "gross": "Gross payments", "overtime": "Overtime",
     "bonus": "Bonuses and commissions", "directors_fees": "Directors' fees",
     "allowance": "Allowance", "paid_leave": "Paid leave",
     "salary_sacrifice_super": "Salary sacrifice - super",
@@ -162,6 +163,8 @@ class PayItem(Base):
     company_id: Mapped[uuid.UUID] = _company_column()
     code: Mapped[str] = mapped_column(sa.String(30), nullable=False)
     name: Mapped[str] = mapped_column(sa.String(200), nullable=False)
+    # 0.3.0 (aupay_003): the name printed on payslips, when it differs from `name`.
+    payslip_name: Mapped[str] = mapped_column(sa.String(200), nullable=False, server_default="")
     category: Mapped[str] = mapped_column(sa.String(30), nullable=False, server_default="gross")
     # The STP sub-type within the category (allowance type, leave type, lump sum letter).
     stp_subtype: Mapped[str] = mapped_column(sa.String(10), nullable=False, server_default="")
@@ -297,8 +300,16 @@ PAY_ITEM_KINDS = {"wage": "Salary and wages", "deduction": "Deduction",
                   "super": "Superannuation", "expense": "Employer expense", "tax": "Tax"}
 LEAVE_TYPES = {"annual": "Annual leave", "personal": "Personal/carer's leave",
                "lwop": "Leave without pay"}
-SUPER_TYPES = {"sg": "Superannuation guarantee", "salary_sacrifice": "Salary sacrifice",
-               "employer_additional": "Employer additional"}
+SUPER_TYPES = {"sg": "Superannuation guarantee (expense)",
+               "salary_sacrifice": "Salary sacrifice (deduction)",
+               "employee_additional": "Employee additional (deduction)",
+               "spouse": "Spouse (deduction)",
+               "employer_additional": "Employer additional (expense)",
+               "productivity": "Productivity (expense)",
+               "redundancy": "Redundancy (expense)"}
+# Super the employee pays from net pay after tax, and super the employer pays on top.
+EMPLOYEE_SUPER_AFTER_TAX = frozenset({"employee_additional", "spouse"})
+EMPLOYER_SUPER_EXTRA = frozenset({"employer_additional", "productivity", "redundancy"})
 
 
 class EmployeePayItem(Base):

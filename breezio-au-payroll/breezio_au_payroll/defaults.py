@@ -13,27 +13,76 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from breezio_au_payroll.models import EmployeePayItem, PayItem
 
 BASE_SALARY, BASE_HOURLY = "BASE_SALARY", "BASE_HOURLY"
+# Worked out by the module for every employee: never archived, rules fixed.
+SYSTEM_CODES = frozenset({BASE_SALARY, BASE_HOURLY, "PAYG", "SG"})
 
-# code: field values
+# code: field values. The typical Australian payroll set; companies add their own.
+# "unassigned" (To be assigned) marks items whose STP category the company should
+# confirm before lodging.
+W = dict(kind="wage")
 DEFAULT_PAY_ITEMS: dict[str, dict] = {
-    BASE_SALARY: dict(name="Base Salary", kind="wage", wage_basis="salary", category="gross"),
-    BASE_HOURLY: dict(name="Base Hourly", kind="wage", wage_basis="hourly", category="gross"),
-    "OVERTIME_15": dict(name="Overtime (1.5x)", kind="wage", wage_basis="hourly", category="overtime",
-                        rate_multiplier=1.5, is_ote=False),
-    "ANNUAL_LEAVE": dict(name="Annual Leave Pay", kind="wage", wage_basis="hourly",
-                         category="paid_leave", stp_subtype="O", leave_type="annual"),
-    "PERSONAL_LEAVE": dict(name="Personal Leave Pay", kind="wage", wage_basis="hourly",
-                           category="paid_leave", stp_subtype="O", leave_type="personal"),
-    "LWOP": dict(name="Leave Without Pay", kind="wage", wage_basis="hourly", category="unpaid_leave",
+    # ── wages and salary ──
+    "ADVANCE": dict(W, name="Advance", wage_basis="salary", category="not_reportable",
+                    taxable=False, is_ote=False),
+    "ANNUAL_LEAVE_LOADING": dict(W, name="Annual Leave Loading", wage_basis="hourly",
+                                 category="unassigned"),
+    "ANNUAL_LEAVE": dict(W, name="Annual Leave Pay", wage_basis="hourly", category="paid_leave",
+                         stp_subtype="O", leave_type="annual"),
+    "BACK_PAY": dict(W, name="Back Pay", wage_basis="hourly", category="unassigned"),
+    BASE_HOURLY: dict(W, name="Base Hourly", wage_basis="hourly", category="gross"),
+    BASE_SALARY: dict(W, name="Base Salary", wage_basis="salary", category="gross"),
+    "BONUS": dict(W, name="Bonus", wage_basis="salary", category="bonus"),
+    "CAR_ALLOWANCE": dict(W, name="Car Allowance", wage_basis="salary", category="allowance",
+                          stp_subtype="RD", is_ote=False),
+    "CDEP": dict(W, name="CDEP Payments", wage_basis="hourly", category="unassigned"),
+    "CHRISTMAS_BONUS": dict(W, name="Christmas Bonus", wage_basis="salary", category="bonus"),
+    "COMMISSION": dict(W, name="Commission", wage_basis="salary", category="bonus"),
+    "LWOP": dict(W, name="Leave Without Pay", wage_basis="hourly", category="unpaid_leave",
                  leave_type="lwop", is_ote=False, taxable=False),
-    "BONUS": dict(name="Bonus", kind="wage", wage_basis="salary", category="bonus"),
-    "PAYG": dict(name="PAYG Withholding", kind="tax", category="gross", is_ote=False),
+    "LONG_SERVICE_LEAVE": dict(W, name="Long Service Leave", wage_basis="hourly", category="unassigned"),
+    "OVERTIME_15": dict(W, name="Overtime (1.5x)", wage_basis="hourly", category="overtime",
+                        rate_multiplier=1.5, is_ote=False),
+    "OVERTIME_20": dict(W, name="Overtime (2x)", wage_basis="hourly", category="overtime",
+                        rate_multiplier=2, is_ote=False),
+    "PERSONAL_LEAVE": dict(W, name="Personal Leave Pay", wage_basis="hourly", category="paid_leave",
+                           stp_subtype="O", leave_type="personal"),
+    "TRAVEL_ALLOWANCE": dict(W, name="Travel Allowance", wage_basis="salary", category="allowance",
+                             stp_subtype="AD", is_ote=False),
+    "UNUSED_ANNUAL_LEAVE": dict(W, name="Unused Annual Leave", wage_basis="hourly", category="gross",
+                                is_ote=False),
+    "UNUSED_LSL": dict(W, name="Unused Long Service Leave", wage_basis="hourly",
+                       category="unassigned", is_ote=False),
+    # ── superannuation ──
+    "EMPLOYEE_ADDITIONAL": dict(name="Employee Additional", kind="super", super_type="employee_additional",
+                                category="not_reportable", is_ote=False, taxable=False),
+    "EMPLOYER_ADDITIONAL": dict(name="Employer Additional", kind="super", super_type="employer_additional",
+                                category="unassigned", is_ote=False, taxable=False),
+    "PRODUCTIVITY_SUPER": dict(name="Productivity Superannuation", kind="super", super_type="productivity",
+                               category="unassigned", is_ote=False, taxable=False),
+    "REDUNDANCY_SUPER": dict(name="Redundancy Superannuation", kind="super", super_type="redundancy",
+                             category="unassigned", is_ote=False, taxable=False),
+    "SALARY_SACRIFICE": dict(name="Salary Sacrifice", kind="super", super_type="salary_sacrifice",
+                             category="salary_sacrifice_super", is_ote=False, taxable=False),
+    "SPOUSE_SUPER": dict(name="Spouse", kind="super", super_type="spouse", category="not_reportable",
+                         is_ote=False, taxable=False),
     "SG": dict(name="Superannuation Guarantee", kind="super", super_type="sg",
                category="resc", is_ote=False, taxable=False),
-    "SALARY_SACRIFICE": dict(name="Salary Sacrifice (super)", kind="super",
-                             super_type="salary_sacrifice", category="salary_sacrifice_super",
-                             calc_method="fixed", is_ote=False, taxable=False),
+    # ── deductions ──
+    "ADVANCE_REPAYMENT": dict(name="Advance Repayment", kind="deduction", category="deduction",
+                              calc_method="percent", is_ote=False, taxable=False),
+    "EMPLOYEE_PURCHASE": dict(name="Employee Purchase", kind="deduction", category="deduction",
+                              is_ote=False, taxable=False),
+    "ONE_TIME_DEDUCTION": dict(name="One-Time Deduction", kind="deduction", category="deduction",
+                               is_ote=False, taxable=False),
+    "UNION_FEE": dict(name="Union Fee", kind="deduction", category="deduction",
+                      is_ote=False, taxable=False),
+    # ── expenses ──
+    "WORKCOVER": dict(name="WorkCover", kind="expense", category="expense", calc_method="percent",
+                      is_ote=False, taxable=False),
+    # ── tax ──
+    "PAYG": dict(name="PAYG Withholding", kind="tax", category="gross", is_ote=False),
 }
+
 # What a new employee is given, by pay basis (the screenshot's "allocated" items).
 ALLOCATED = {
     "annual": [BASE_SALARY, "ANNUAL_LEAVE", "PERSONAL_LEAVE", "LWOP", "BONUS", "PAYG", "SG"],

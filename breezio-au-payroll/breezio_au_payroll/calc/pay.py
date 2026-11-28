@@ -26,6 +26,9 @@ from breezio_au_payroll.calc.tables import TaxTable
 CENT = Decimal("0.01")
 ZERO = Decimal("0")
 PRE_TAX = {"salary_sacrifice_super", "salary_sacrifice_other"}
+# Super the employee pays from net pay after tax, and super the employer adds on top.
+EMPLOYEE_SUPER_AFTER_TAX = {"employee_additional", "spouse"}
+EMPLOYER_SUPER_EXTRA = {"employer_additional", "productivity", "redundancy"}
 WEEKS_IN_PERIOD = {"weekly": Decimal(1), "fortnightly": Decimal(2),
                    "monthly": Decimal(52) / Decimal(12), "quarterly": Decimal(13)}
 UNDER_18_HOURS = Decimal(30)
@@ -41,7 +44,7 @@ class PayLine:
     hours: Decimal = ZERO         # ordinary hours, for leave accrual
     kind: str = "wage"            # wage | deduction | super | expense
     leave_type: str = ""          # annual | personal | lwop, for leave paid or taken
-    super_type: str = ""          # salary_sacrifice | employer_additional
+    super_type: str = ""          # salary_sacrifice | employee_additional | spouse | employer_additional ...
     percent: Decimal = ZERO       # when set, amount = percent % of gross (OTE for super)
 
 
@@ -105,7 +108,8 @@ def calculate(lines: list[PayLine], *, period: str, profile: payg.TaxProfile,
     if taxable < 0:
         raise ValueError("salary sacrifice is larger than taxable earnings")
     tax = payg.withholding(taxable, period, profile, table)
-    deductions = _cents(_sum(lines, lambda l: l.kind == "deduction" or l.category == "deduction"))
+    deductions = _cents(_sum(lines, lambda l: l.kind == "deduction" or l.category == "deduction"
+                             or (l.kind == "super" and l.super_type in EMPLOYEE_SUPER_AFTER_TAX)))
     net = gross - sacrifice - tax - deductions
     if net < 0:
         raise ValueError("deductions are larger than pay after tax")
@@ -136,6 +140,6 @@ def calculate(lines: list[PayLine], *, period: str, profile: payg.TaxProfile,
         leave.accrue(accrual_hours, employment_basis), table.financial_year, table.status,
         warnings, salary_sacrifice_other=sacrifice_other, ote=ote,
         employer_super_extra=_cents(_sum(lines, lambda l: l.kind == "super"
-                                         and l.super_type == "employer_additional")),
+                                         and l.super_type in EMPLOYER_SUPER_EXTRA)),
         employer_expenses=_cents(_sum(lines, lambda l: l.kind == "expense")),
         leave_taken=taken, lines=lines)

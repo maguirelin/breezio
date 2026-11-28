@@ -26,6 +26,9 @@ from ui.components.table import (
 )
 from ui.config import get_role
 
+from breezio_au_payroll import ledger
+from breezio_au_payroll.models import LEAVE_TYPES, PAY_ITEM_CATEGORIES, PAY_ITEM_KINDS, SUPER_TYPES
+
 log = logging.getLogger(__name__)
 
 API = "/api/payroll/employees"
@@ -162,6 +165,7 @@ def setup_ui_routes(app) -> None:
         return HTMLResponse(to_xml(block))
 
     _setup_employee_routes(app)
+    _setup_pay_item_routes(app)
     _setup_pay_run_routes(app)
 
 
@@ -349,8 +353,8 @@ def _allocate_form(employee_id: str, tab: str, items: list[dict], allocations: l
     taken = {a["pay_item"]["id"] for a in allocations}
     choices = [i for i in items if i["kind"] in kinds and i["id"] not in taken and not i["archived"]]
     if not choices:
-        return P("Every pay item of this type is already allocated. Add new pay items in "
-                 "payroll settings.", cls="form-hint")
+        return P("Every pay item of this type is already allocated. Create more on ",
+                 A("Pay items", href="/payroll/pay-items"), ".", cls="form-hint")
     return Form(
         Div(Label("Add pay item", cls="form-label"),
             Select(*[Option(i["name"], value=i["id"]) for i in choices], name="pay_item_id",
@@ -675,6 +679,299 @@ def _setup_employee_routes(app) -> None:
         return HTMLResponse("", headers={"HX-Redirect": f"/payroll/employees/{employee_id}"})
 
 
+# ── pay item settings ─────────────────────────────────────────────────────────
+
+ITEMS_API = "/api/payroll/pay-items"
+ITEM_FORM_ID = "payroll-item-form"
+ITEMS_ERROR = ("Pay items could not be loaded, so none are shown below. "
+               "That is a connection problem, not an empty list.")
+KIND_FILTERS = [("wage", "Wages and salary"), ("super", "Superannuation"), ("deduction", "Deductions"),
+                ("expense", "Expenses"), ("tax", "Tax")]
+CREATE_LABEL = {"wage": "wage", "super": "super", "deduction": "deduction", "expense": "expense"}
+ITEM_CHOICES = {
+    "kind": [(k, v) for k, v in PAY_ITEM_KINDS.items()],
+    "category": [(k, v) for k, v in PAY_ITEM_CATEGORIES.items()],
+    "wage_basis": [("hourly", "Hourly (hours x the employee's rate)"), ("salary", "Salary (an amount)")],
+    "leave_type": [("", "Not leave")] + [(k, v) for k, v in LEAVE_TYPES.items()],
+    "super_type": [("", "Not super")] + [(k, v) for k, v in SUPER_TYPES.items() if k != "sg"],
+    "calc_method": [("fixed", "Fixed amount"), ("percent", "Percentage")],
+}
+# (field, label, kind, hint) - kind: text | number | select | check
+ITEM_FIELDS = [
+    ("code", "Code", "text", "A short unique code, such as UNION or WCOMP. It cannot change later."),
+    ("name", "Pay item name", "text", "How the item is listed in Celerp."),
+    ("payslip_name", "Name for pay slip", "text", "Printed on payslips. Blank: the pay item name."),
+    ("kind", "Type", "select", "Wage pays the employee; deduction comes out of net pay; super is "
+                               "salary sacrifice or employer additional; expense is the employer's cost."),
+    ("category", "ATO reporting category", "select", "How the amount is reported to the ATO in STP. "
+                                                       "Set every \"To be assigned\" item before lodging."),
+    ("stp_subtype", "STP sub-type", "text", "Allowance type, leave type or lump sum letter, when STP asks for one."),
+    ("wage_basis", "Pay basis (wages)", "select", ""),
+    ("rate_multiplier", "Rate multiplier (hourly wages)", "number", "1.5 for time and a half."),
+    ("leave_type", "Leave", "select", "Paid leave lines come off the leave balance; leave without pay "
+                                      "reduces a salary."),
+    ("super_type", "Super type", "select", ""),
+    ("calc_method", "Calculated as", "select", "A percentage of gross pay (super: of ordinary time earnings)."),
+    ("default_amount", "Default amount ($)", "number", ""),
+    ("default_percent", "Default percentage (%)", "number", ""),
+    ("taxable", "Taxable (counts toward PAYG)", "check", ""),
+    ("is_ote", "Ordinary time earnings (attracts super)", "check", ""),
+    ("gl_account", "Expense account", "text", "Wages: the account debited (blank: the employee's or 6100). "
+                                              "Expenses: the expense account (blank: 6120)."),
+    ("liability_account", "Liability account", "text", "Deductions and expenses: the account credited "
+                                                       "(blank: 2190 or 2195)."),
+]
+SYSTEM_EDITABLE = {"name", "payslip_name", "gl_account", "liability_account", "stp_subtype"}
+
+
+def _basis(item: dict) -> str:
+    """The third column: pay basis, contribution type or calculation basis."""
+    if item["kind"] == "wage":
+        basis = "Salary" if item["wage_basis"] == "salary" else "Hourly"
+        multiplier = item["rate_multiplier"]
+        return f"{basis} (x{multiplier:g})" if basis == "Hourly" and multiplier != 1 else basis
+    if item["kind"] == "super":
+        return SUPER_TYPES.get(item["super_type"], item["super_type"] or EMPTY)
+    if item["calc_method"] == "percent":
+        return f"Percent ({item['default_percent']:g}%)" if item["default_percent"] else "Percent"
+    return f"Fixed Dollar ({_money(item['default_amount'])})" if item["default_amount"] else "User-Entered"
+
+
+BASIS_HEADING = {"wage": "Pay basis", "super": "Contribution type", "deduction": "Calculation basis",
+                 "expense": "Calculation basis"}
+
+
+def _items_table(items: list[dict], kind: str) -> Table:
+    heads = [sortable_th("Pay item name", 0), Th("Name for pay slip"), sortable_th(BASIS_HEADING[kind], 2)]
+    if kind != "expense":
+        heads.append(sortable_th("ATO reporting category", 3))
+    rows = []
+    for i in items:
+        cells = [Td(A(i["name"], href=f"/payroll/pay-items/{i['id']}")),
+                 Td(Span(i["payslip_name"] or i["name"], cls="text-muted")), Td(_basis(i))]
+        if kind != "expense":
+            cells.append(Td(PAY_ITEM_CATEGORIES.get(i["category"], i["category"])))
+        rows.append(Tr(*cells))
+    return Table(Thead(Tr(*heads)), Tbody(*rows), cls="data-table js-table", id="payroll-items-table",
+                 **{"data-page-size": "50"})
+
+
+def _tax_block(items: list[dict], tables: list[dict] | None, *, can_edit: bool) -> Div:
+    payg = next((i for i in items if i["code"] == "PAYG"), None)
+    parts = []
+    if payg:
+        disabled = {} if can_edit else {"disabled": True}
+        parts.append(Form(
+            H3("PAYG withholding", cls="section-title"),
+            Div(Label("Linked payables account", cls="form-label"),
+                Input(type="text", name="liability_account", value=payg["liability_account"],
+                      cls="form-input", aria_label="Linked payables account", **disabled),
+                P("The liability account PAYG withheld is credited to. Blank: 2130 (or the account set "
+                  "in payroll settings).", cls="form-hint"), cls="form-group"),
+            Div(Span("ATO reporting category", cls="detail-label"), Span("PAYG withholding", cls="detail-value"),
+                cls="form-group"),
+            (Div(Button("Save", type="submit", cls="btn btn--primary"), cls="form-actions") if can_edit else ""),
+            id=ITEM_FORM_ID, cls="form-card", hx_post=f"/payroll/pay-items/{payg['id']}/save",
+            hx_swap="none"))
+    if tables is None:
+        parts.append(flash("The tax tables could not be loaded.", kind="error"))
+    else:
+        verified = [t for t in tables if t["status"] == "verified"]
+        latest = max(verified, key=lambda t: t["effective_from"]) if verified else None
+        rows = [Tr(Td(f"FY{t['financial_year']}"), Td(t["effective_from"]), Td(t["effective_to"]),
+                   Td(t["status"].capitalize()),
+                   Td(f"{float(t['sg_rate']) * 100:g}%" if t["sg_rate"] else EMPTY, cls="cell--number"))
+                for t in tables]
+        parts.append(Div(
+            H3("Tax table information", cls="section-title"),
+            P(f"Tax table revision date: {latest['effective_from']}" if latest else
+              "No tax table is verified yet.", cls="form-hint"),
+            Table(Thead(Tr(Th("Table"), Th("From"), Th("To"), Th("Status"), Th("Super guarantee", cls="text-right"))),
+                  Tbody(*rows), cls="data-table"), cls="section-card"))
+    return Div(*parts)
+
+
+def _item_field(item: dict, field: str, label: str, kind: str, hint: str, *, editable: bool) -> Div:
+    value = item.get(field)
+    disabled = {} if editable else {"disabled": True}
+    if kind == "select":
+        control = Select(*[Option(text, value=key, selected=key == (value or ""))
+                           for key, text in ITEM_CHOICES[field]],
+                         name=field, cls="form-input", aria_label=label, **disabled)
+    elif kind == "check":
+        return Div(Input(type="hidden", name=f"{field}__shown", value="1"),
+                   Label(Input(type="checkbox", name=field, value="on", checked=bool(value), **disabled),
+                         " ", label, cls="form-label--inline"),
+                   P(hint, cls="form-hint") if hint else "", cls="form-group form-group--inline")
+    else:
+        attrs = {"step": "0.0001", "min": "0"} if kind == "number" else {}
+        shown = "" if value is None else (f"{value:g}" if isinstance(value, float) else str(value))
+        control = Input(type=kind, name=field, value=shown, cls="form-input", aria_label=label,
+                        **attrs, **disabled)
+    return Div(Label(label, cls="form-label"), control, P(hint, cls="form-hint") if hint else "",
+               cls="form-group")
+
+
+def _item_form(item: dict | None, *, can_edit: bool, kind: str = "wage") -> Form:
+    """The create form (item None, for one type) or the edit form for one pay item."""
+    item = item or {"kind": kind, "category": "unassigned" if kind != "deduction" else "deduction",
+                    "wage_basis": "hourly", "rate_multiplier": 1.0, "calc_method": "fixed",
+                    "taxable": kind == "wage", "is_ote": kind == "wage", "system": False}
+    creating = "id" not in item
+    fields = []
+    for field, label, kind, hint in ITEM_FIELDS:
+        if field == "code" and not creating:
+            continue
+        editable = can_edit and (not item.get("system") or field in SYSTEM_EDITABLE)
+        fields.append(_item_field(item, field, label, kind, hint, editable=editable))
+    notice = (P("Calculated automatically for every employee: only the name, accounts and STP "
+                "sub-type can change.", cls="form-hint") if item.get("system") else "")
+    actions = (Div(Button("Create pay item" if creating else "Save", type="submit", cls="btn btn--primary"),
+                   cls="form-actions") if can_edit else "")
+    url = "/payroll/pay-items/create" if creating else f"/payroll/pay-items/{item['id']}/save"
+    title = f"Create {CREATE_LABEL.get(item['kind'], '')} pay item" if creating else "Settings"
+    return Form(H3(title, cls="section-title"), notice, *fields, actions,
+                id=ITEM_FORM_ID, cls="form-card", hx_post=url,
+                **({"hx_swap": "none"} if creating else
+                   {"hx_target": f"#{ITEM_FORM_ID}", "hx_swap": "outerHTML"}))
+
+
+def _items_view(items: list[dict], kind: str, archived: bool, *, can_edit: bool,
+                error: str | None = None, tables: list[dict] | None = None) -> Div:
+    def link(key, label):
+        query = "&".join(p for p in (f"kind={key}", "show=archived" if archived else "") if p)
+        return A(label, href=f"/payroll/pay-items?{query}",
+                 cls=f"tab-link {'tab-link--active' if key == kind else ''}")
+    shown = sorted((i for i in items if i["kind"] == kind), key=lambda i: i["name"].lower())
+    actions = [A("Active pay items" if archived else "Archived", cls="btn btn--sm btn--ghost",
+                 href="/payroll/pay-items" if archived else "/payroll/pay-items?show=archived")]
+    if error:
+        block = Div(flash(error, kind="error"),
+                    empty_state_cta("Could not load pay items", "Retry", "/payroll/pay-items"))
+    elif kind == "tax" and not archived:
+        block = _tax_block(items, tables, can_edit=can_edit)
+    elif not shown:
+        block = empty_state_cta("No archived pay items." if archived else "No pay items of this type yet.")
+    else:
+        block = Div(_items_table(shown, kind), table_pager("payroll-items-table"))
+    creatable = can_edit and not archived and not error and kind in CREATE_LABEL
+    return Div(breadcrumbs([("Payroll", None), ("Pay items", None)]),
+               page_header("Archived pay items" if archived else "Pay items", *actions),
+               Div(*[link(k, label) for k, label in KIND_FILTERS], cls="tab-bar"), block,
+               (_item_form(None, can_edit=True, kind=kind) if creatable else ""),
+               Script(ENHANCED_TABLE_JS))
+
+
+def _item_body(form, *, creating: bool, system: bool) -> dict:
+    """The API body from the pay item form. Fields not on the form are left alone."""
+    body: dict = {}
+    for field, _label, kind, _hint in ITEM_FIELDS:
+        if field == "code" and not creating:
+            continue
+        if system and field not in SYSTEM_EDITABLE:
+            continue
+        if kind == "check":
+            if f"{field}__shown" in form:
+                body[field] = (form.get(field) or "") == "on"
+            continue
+        if field not in form:
+            continue
+        raw = (form.get(field) or "").strip()
+        if kind == "number":
+            body[field] = raw or "0"
+        else:
+            body[field] = raw
+    if creating and body.get("code"):
+        body["code"] = body["code"].upper().replace(" ", "_")
+    return body
+
+
+def _setup_pay_item_routes(app) -> None:
+
+    def _refused(status: int, payload: dict, fallback: str) -> HTMLResponse:
+        if status == 401:
+            return HTMLResponse("", status_code=401, headers={"HX-Redirect": "/login"})
+        return HTMLResponse("", status_code=status or 502,
+                            headers=toast_header(_api_message(payload, fallback), "error"))
+
+    @app.get("/payroll/pay-items")
+    async def pay_items_page(request: Request):
+        archived = request.query_params.get("show") == "archived"
+        kind = request.query_params.get("kind") or "wage"
+        kind = kind if kind in dict(KIND_FILTERS) else "wage"
+        status, payload = await _call(request, "GET", ITEMS_API,
+                                      params={"show": "archived"} if archived else None)
+        if status == 401:
+            return RedirectResponse("/login", status_code=302)
+        if status == 403:
+            return RedirectResponse("/dashboard", status_code=302)
+        settings, can_edit = await _context(request)
+        tables = None
+        if kind == "tax":
+            tstatus, tpayload = await _call(request, "GET", "/api/payroll/tax-tables")
+            tables = tpayload.get("items", []) if tstatus == 200 else None
+        body = _items_view(payload.get("items", []), kind, archived, can_edit=can_edit,
+                           error=None if status == 200 else ITEMS_ERROR, tables=tables)
+        return await base_shell(body, title="Pay items - Celerp", nav_active="payroll_items",
+                                request=request, company_settings=settings)
+
+    @app.post("/payroll/pay-items/create")
+    async def pay_item_create(request: Request):
+        body = _item_body(await request.form(), creating=True, system=False)
+        status, payload = await _call(request, "POST", ITEMS_API, json=body)
+        if status != 201:
+            return _refused(status, payload, "The pay item could not be created")
+        return HTMLResponse("", headers={"HX-Redirect": f"/payroll/pay-items/{payload['id']}"})
+
+    @app.get("/payroll/pay-items/{item_id}")
+    async def pay_item_page(request: Request, item_id: str):
+        status, item = await _call(request, "GET", f"{ITEMS_API}/{item_id}")
+        if status == 401:
+            return RedirectResponse("/login", status_code=302)
+        if status in (403, 404):
+            return RedirectResponse("/payroll/pay-items", status_code=302)
+        settings, can_edit = await _context(request)
+        if status != 200:
+            body = Div(flash("This pay item could not be loaded, so none of it is shown.", kind="error"),
+                       empty_state_cta("Could not load the pay item", "Retry", f"/payroll/pay-items/{item_id}"))
+        else:
+            actions = []
+            if can_edit and not item["system"]:
+                verb = "restore" if item["archived"] else "archive"
+                actions.append(Button(verb.capitalize(), type="button", cls="btn btn--sm btn--ghost",
+                                      hx_post=f"/payroll/pay-items/{item_id}/{verb}", hx_swap="none"))
+            notices = ([flash("This pay item is archived: it is no longer offered for new pay runs "
+                              "or allocations.", kind="info")] if item["archived"] else [])
+            body = Div(breadcrumbs([("Payroll", None), ("Pay items", "/payroll/pay-items"),
+                                    (item["name"], None)]),
+                       page_header(f"{item['name']} ({item['code']})", *actions), *notices,
+                       _item_form(item, can_edit=can_edit))
+        return await base_shell(body, title="Pay item - Celerp", nav_active="payroll_items",
+                                request=request, company_settings=settings)
+
+    @app.post("/payroll/pay-items/{item_id}/save")
+    async def pay_item_save(request: Request, item_id: str):
+        status, item = await _call(request, "GET", f"{ITEMS_API}/{item_id}")
+        if status != 200:
+            return _refused(status, item, "The pay item could not be loaded")
+        body = _item_body(await request.form(), creating=False, system=item["system"])
+        status, payload = await _call(request, "PATCH", f"{ITEMS_API}/{item_id}", json=body)
+        if status != 200:
+            return _refused(status, payload, "The pay item could not be saved")
+        _settings, can_edit = await _context(request)
+        return HTMLResponse(to_xml(_item_form(payload, can_edit=can_edit)),
+                            headers=toast_header(f"Saved {payload['name']}", "success"))
+
+    @app.post("/payroll/pay-items/{item_id}/{verb}")
+    async def pay_item_archive(request: Request, item_id: str, verb: str):
+        if verb not in ("archive", "restore"):
+            return HTMLResponse("", status_code=404)
+        status, payload = await _call(request, "POST", f"{ITEMS_API}/{item_id}/{verb}")
+        if status != 200:
+            return _refused(status, payload, f"The pay item could not be {verb}d")
+        return HTMLResponse("", headers={"HX-Redirect": f"/payroll/pay-items/{item_id}"})
+
+
 # ── pay runs ──────────────────────────────────────────────────────────────────
 
 RUNS_API = "/api/payroll/pay-runs"
@@ -906,11 +1203,46 @@ def _setup_pay_run_routes(app) -> None:
     async def run_action(request: Request, run_id: str, action: str):
         if action not in {"finalise", "discard", "post", "mark-paid"}:
             return HTMLResponse("", status_code=404)
+        if action == "post":
+            return await _post_to_ledger(request, run_id)
         status, payload = await _call(request, "POST", f"{RUNS_API}/{run_id}/{action}")
         if status != 200:
             return _error(status, payload, f"The pay run could not be {action.replace('-', ' ')}ed")
         target = "/payroll/pay-runs" if action == "discard" else f"/payroll/pay-runs/{run_id}"
         return HTMLResponse("", headers={"HX-Redirect": target})
+
+    async def _post_to_ledger(request: Request, run_id: str) -> HTMLResponse:
+        """Post the run's journal to Celerp accounting, then record it on the run.
+
+        This runs on the page side on purpose: in Celerp's desktop app the API
+        process is not told the API's own address, so a call to the accounting
+        API from inside it cannot connect, while the page side can.
+        """
+        status, info = await _call(request, "GET", f"{RUNS_API}/{run_id}/journal")
+        if status != 200:
+            return _error(status, info, "The pay run's journal could not be worked out")
+        if info["status"] in ("posted", "paid"):
+            return HTMLResponse("", headers={"HX-Redirect": f"/payroll/pay-runs/{run_id}"})
+        if info["status"] != "finalised":
+            return _error(409, {}, "Finalise the pay run before posting it")
+        postings = [ledger.Posting(e["account"], Decimal(e["debit"]), Decimal(e["credit"]))
+                    for e in info["entries"]]
+        try:
+            await ledger.prepare_accounts(request, info["default_accounts"],
+                                          set(info["required_accounts"]))
+            journal_id = await ledger.post_journal(request, date=info["date"], memo=info["memo"],
+                                                   token=info["token"], postings=postings)
+        except ledger.LedgerError as exc:
+            return _error(exc.status if exc.status >= 400 else 502, {"detail": exc.detail},
+                          "The journal could not be posted")
+        status, payload = await _call(request, "POST", f"{RUNS_API}/{run_id}/posted",
+                                      json={"journal_id": journal_id})
+        if status != 200:
+            # Posted in the ledger but not recorded here: posting again is safe, the
+            # same token returns the same journal.
+            return _error(status, payload, f"Journal {journal_id} was posted, but the pay run could "
+                                           "not record it. Post again to record it.")
+        return HTMLResponse("", headers={"HX-Redirect": f"/payroll/pay-runs/{run_id}"})
 
     async def _download(request: Request, path: str) -> Response:
         try:
