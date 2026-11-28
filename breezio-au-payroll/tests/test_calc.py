@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: LicenseRef-Breezio-Proprietary
+"""The pay calculation's mechanics: rounding, period conversion, scale choice,
+super cap, leave accrual, gross to net, and table selection.
+
+The expected amounts are worked by hand from the coefficients in the shipped
+tables. Those tables are still unverified, so these tests prove the engine does
+the ATO's arithmetic, not that the coefficients are the ATO's. That is
+test_golden.py's job.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from datetime import date
+from decimal import Decimal as D
+from pathlib import Path
+
+import pytest
+
+MODULE_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(MODULE_DIR))
+
+from breezio_au_payroll.calc import leave, pay, payg, superannuation  # noqa: E402
+from breezio_au_payroll.calc.tables import TABLE_FILES, TableError, parse_table, table_for  # noqa: E402
+
+TABLE_DIR = MODULE_DIR / "breezio_au_payroll" / "calc" / "resources" / "tables"
+
+
+def _tables():
+    return [parse_table(json.loads((TABLE_DIR / name).read_text())) for name in TABLE_FILES]
+
+
+TABLES = _tables()
+FY25 = next(t for t in TABLES if t.financial_year == "2024-25")
+FY26 = next(t for t in TABLES if t.financial_year == "2025-26")
+FY27 = next(t for t in TABLES if t.financial_year == "2026-27")
+RESIDENT = payg.TaxProfile()
+
+
+# ── period conversion and rounding ──
+
+@pytest.mark.parametrize("earnings,period", [
+    (D("1000.50"), "weekly"), (D("2001.75"), "fortnightly"),
+    (D("4333.33"), "monthly"), (D("13000"), "quarterly"),
+])
+def test_weekly_equivalent_ignores_cents_and_adds_99(earnings, period):
+    assert payg.weekly_equivalent(earnings, period) == D("1000.99")
+
+
+def test_half_a_dollar_rounds_up():
+    assert payg._nearest_dollar(D("142.50")) == D("143")
+    assert payg._nearest_dollar(D("142.49")) == D("142")
+
+
+@pytest.mark.parametrize("earnings,period,expected", [
+    (D("1000"), "weekly", D("143")),        # 0.3227 x 1000.99 - 180.0385 = 142.98
+    (D("2000"), "fortnightly", D("286")),   # weekly 143 x 2
+    (D("4333.33"), "monthly", D("620")),    # 143 x 13 / 3 = 619.67
+    (D("13000"), "quarterly", D("1859")),   # 143 x 13
+])
+def test_scale_2_across_periods(earnings, period, expected):
+    assert payg.withholding(earnings, period, RESIDENT, FY25) == expected
+
+
+def test_below_the_tax_free_threshold_withholds_nothing():
+    assert payg.withholding(D("300"), "weekly", RESIDENT, FY25) == 0
+
+
+def test_zero_pay_withholds_nothing():
+    assert payg.withholding(D("0"), "weekly", RESIDENT, FY25) == 0
+
+
+def test_scale_1_no_tax_free_threshold():
+    profile = payg.TaxProfile(tax_free_threshold=False)
+    assert payg.withholding(D("1000"), "weekly", profile, FY25) == D("255")   # 254.60
+    assert payg.withholding(D("400"), "weekly", profile, FY25) == D("76")     # negative b band
+
+
+def test_scale_3_foreign_resident():
+    profile = payg.TaxProfile(residency="foreign")
+    assert payg.withholding(D("1000"), "weekly", profile, FY25) == D("300")
+
+
+def test_no_tfn_is_a_flat_rate_on_whole_dollars():
+    no_tfn = payg.TaxProfile(tfn_status="not_provided")
+    assert payg.withholding(D("1000.75"), "weekly", no_tfn, FY25) == D("470")
+    foreign = payg.TaxProfile(tfn_status="not_provided", residency="foreign")
+    assert payg.withholding(D("1000.75"), "weekly", foreign, FY25) == D("450")
+
+
+# ── scale choice and refusals ──
+
+@pytest.mark.parametrize("profile,scale", [
+    (payg.TaxProfile(), "2"),
+    (payg.TaxProfile(tax_free_threshold=False), "1"),
+    (payg.TaxProfile(residency="foreign"), "3"),
+    (payg.TaxProfile(tfn_status="not_provided"), "4"),
+    (payg.TaxProfile(medicare_variation="full"), "5"),
+    (payg.TaxProfile(medicare_variation="half"), "6"),
+    (payg.TaxProfile(tfn_status="applied"), "2"),
+])
+def test_scale_for(profile, scale):
+    assert payg.scale_for(profile) == scale
+
+
+def test_a_scale_missing_from_the_table_is_refused_not_guessed():
+    with pytest.raises(TableError, match="Scale 5"):
+        payg.withholding(D("1000"), "weekly", payg.TaxProfile(medicare_variation="full"), FY25)
+
+
+def test_study_loans_are_refused_until_schedule_8_is_entered():
+    with pytest.raises(TableError, match="Schedule 8"):
+        payg.withholding(D("1000"), "weekly", payg.TaxProfile(study_loan=True), FY25)
+
+
+def test_working_holiday_makers_are_refused():
+    with pytest.raises(TableError, match="Schedule 15"):
+        payg.scale_for(payg.TaxProfile(residency="whm"))
+
+
+def test_an_unknown_period_is_refused():
+    with pytest.raises(ValueError):
+        payg.weekly_equivalent(D("100"), "daily")
+
+
+# ── tables ──
+
+def test_tables_cover_consecutive_years():
+    for earlier, later in zip(TABLES, TABLES[1:]):
+        assert (later.effective_from - earlier.effective_to).days == 1
+
+
+def test_table_for_picks_the_year_of_the_payment_date():
+    assert table_for(date(2025, 6, 30), TABLES, require_verified=False) is FY25
+    assert table_for(date(2025, 7, 1), TABLES, require_verified=False) is FY26
+
+
+def test_pay_runs_refuse_an_unverified_table():
+    with pytest.raises(TableError, match="unverified"):
+        table_for(date(2025, 8, 1), TABLES, require_verified=True)
+
+
+@pytest.mark.parametrize("earnings,period,profile,expected", [
+    (D("1000"), "weekly", RESIDENT, D("138")),       # 0.3227 x 1000.99 - 185.1935 = 137.83
+    (D("2000"), "fortnightly", RESIDENT, D("276")),
+    (D("400"), "weekly", RESIDENT, D("6")),          # 15% band: 0.15 x 400.99 - 54.3462 = 5.80
+    (D("300"), "weekly", RESIDENT, D("0")),          # below $362
+    (D("1000"), "weekly", payg.TaxProfile(tax_free_threshold=False), D("249")),  # 248.67
+    (D("100"), "weekly", payg.TaxProfile(tax_free_threshold=False), D("15")),    # 14.9985
+])
+def test_fy2026_27_scales_1_and_2(earnings, period, profile, expected):
+    assert payg.withholding(earnings, period, profile, FY27) == expected
+
+
+def test_fy2026_27_still_has_no_foreign_resident_scale():
+    assert FY27.status == "unverified"
+    with pytest.raises(TableError, match="Scale 3"):
+        payg.withholding(D("1000"), "weekly", payg.TaxProfile(residency="foreign"), FY27)
+
+
+def test_no_table_for_a_date_outside_every_year():
+    with pytest.raises(TableError, match="no tax table"):
+        table_for(date(2020, 1, 1), TABLES, require_verified=False)
+
+
+def test_a_table_without_an_open_last_band_is_rejected():
+    with pytest.raises(TableError, match="open band"):
+        parse_table({"financial_year": "x", "effective_from": "2024-07-01",
+                     "effective_to": "2025-06-30", "scales": {"2": [[100, 0.1, 0]]}})
+
+
+# ── super ──
+
+def test_super_guarantee_at_12_percent():
+    r = superannuation.guarantee(D("2000"), FY26)
+    assert (r.guarantee, r.capped, r.cap_known) == (D("240.00"), False, True)
+
+
+def test_super_is_capped_at_the_quarterly_base():
+    r = superannuation.guarantee(D("2000"), FY26, ote_quarter_to_date=D("61000"))
+    assert (r.ote_counted, r.guarantee, r.capped) == (D("1500"), D("180.00"), True)
+
+
+def test_super_without_a_known_base_is_uncapped_and_says_so():
+    r = superannuation.guarantee(D("2000"), FY27, ote_quarter_to_date=D("99999"))
+    assert (r.guarantee, r.cap_known) == (D("240.00"), False)
+
+
+# ── leave ──
+
+def test_full_time_leave_accrual_per_fortnight():
+    a = leave.accrue(D("76"), "F")
+    assert (a.annual_hours, a.personal_hours) == (D("5.8462"), D("2.9231"))
+
+
+def test_casuals_accrue_no_leave():
+    a = leave.accrue(D("76"), "C")
+    assert (a.annual_hours, a.personal_hours) == (D("0"), D("0"))
+
+
+# ── gross to net ──
+
+def test_gross_to_net_with_salary_sacrifice_and_a_deduction():
+    lines = [pay.PayLine("ORD", "gross", D("2000"), hours=D("76")),
+             pay.PayLine("SS", "salary_sacrifice_super", D("100")),
+             pay.PayLine("UNION", "deduction", D("50"))]
+    r = pay.calculate(lines, period="fortnightly", profile=RESIDENT, employment_basis="F",
+                      table=FY26)
+    assert r.gross == D("2000.00")
+    assert r.taxable_gross == D("1900.00")
+    assert r.payg == D("254")                 # weekly 950.99 -> 126.85 -> 127, x 2
+    assert r.net == D("1596.00")              # 2000 - 100 - 254 - 50
+    assert r.super_guarantee.guarantee == D("240.00")
+    assert r.salary_sacrifice_super == D("100.00")
+    assert r.leave.annual_hours == D("5.8462")
+    assert any("preview only" in w for w in r.warnings)
+
+
+def test_deductions_larger_than_net_are_refused():
+    lines = [pay.PayLine("ORD", "gross", D("100")), pay.PayLine("X", "deduction", D("500"))]
+    with pytest.raises(ValueError, match="deductions"):
+        pay.calculate(lines, period="weekly", profile=RESIDENT, employment_basis="F", table=FY26)
+
+
+def test_non_ote_earnings_attract_no_super():
+    lines = [pay.PayLine("OT", "overtime", D("500"), is_ote=False)]
+    r = pay.calculate(lines, period="weekly", profile=RESIDENT, employment_basis="F", table=FY26)
+    assert r.super_guarantee.guarantee == D("0.00")

@@ -1,0 +1,15 @@
+{
+  "financial_year": "2025-26",
+  "effective_from": "2025-07-01",
+  "effective_to": "2026-06-30",
+  "status": "unverified",
+  "source": "Scales copied from FY2024-25 as a starting point (resident rates did not change on 1 July 2025). Check against the NAT 1004 Schedule 1 in force for 2025-26, including any Medicare levy threshold changes, and enter the new marginal Schedule 8 study loan component.",
+  "scales": {
+    "1": [[150, 0.1600, 0.1600], [371, 0.2117, 7.7550], [515, 0.1890, -0.6702], [932, 0.3227, 68.2367], [2246, 0.3200, 65.7202], [3303, 0.3900, 222.9510], [null, 0.4700, 487.2587]],
+    "2": [[361, 0.0000, 0.0000], [500, 0.1600, 57.8462], [625, 0.2600, 107.8462], [721, 0.1800, 57.8462], [865, 0.1890, 64.3365], [1282, 0.3227, 180.0385], [2596, 0.3200, 176.5769], [3653, 0.3900, 358.3077], [null, 0.4700, 650.6154]],
+    "3": [[2596, 0.3000, 0.3000], [3653, 0.3700, 181.7308], [null, 0.4500, 474.0385]]
+  },
+  "no_tfn_rates": {"resident": 0.47, "foreign": 0.45},
+  "stsl": null,
+  "super": {"sg_rate": 0.12, "max_contribution_base_quarterly": 62500}
+}

@@ -1,0 +1,18 @@
+{
+  "id": "breezio-au-payroll.overview",
+  "title": "Set up employees for Australian payroll",
+  "summary": "The Employees page lists everyone you pay, with their pay basis, rate and whether a tax file number is on record.",
+  "keywords": ["payroll", "employees", "tfn", "payg", "super"],
+  "routes": ["/payroll"],
+  "permission": "manage_accounting",
+  "order": 1,
+  "steps": [
+    {
+      "text": "Open Payroll, then Employees, from the sidebar. Each row is one employee. Tax file numbers are stored encrypted and only the last three digits are ever shown.",
+      "labels": {},
+      "image": null,
+      "capture": {"route": "/payroll", "selector": "main", "actions": []}
+    }
+  ],
+  "related": []
+}
