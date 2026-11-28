@@ -66,7 +66,10 @@ PLUGIN_MANIFEST = {
         "aupay_keys": "exclude",
     },
 
-    "help": {"dir": "breezio_au_payroll/help"},
+    # Help pages ship in breezio_au_payroll/help, but the manifest does not
+    # declare them yet: the Community catalog's listing check runs the template
+    # lint pinned at b69e0fa, which refuses the "help" key as unknown. Add back
+    # "help": {"dir": "breezio_au_payroll/help"} once the catalog's pin moves on.
 
     # No depends_on: the module reaches accounting only through its API
     # (ledger.py), so payroll still loads when accounting is off, and posting a

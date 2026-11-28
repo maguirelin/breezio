@@ -1160,6 +1160,16 @@ class TestMigrationsPackage(unittest.TestCase):
 
 
 
+def _module_help_dir():
+    """The module's help folder: the one its manifest declares, or, while the
+    manifest leaves `help` out (breezio-au-payroll does, for the Community
+    catalog's pinned lint), the `help` folder its package ships."""
+    manifest = lint._load_manifest(MODULE / "__init__.py")[0]
+    if "help" in manifest:
+        return MODULE / manifest["help"]["dir"]
+    return MODULE / MODULE.name.replace("-", "_") / "help"
+
+
 class TestHelpDeclaration(unittest.TestCase):
     """help names a folder of help pages inside the module (loader.installed_help_dirs);
     Celerp skips the module's help pages, with only a log line, when it does not."""
@@ -1212,7 +1222,7 @@ class TestHelpDeclaration(unittest.TestCase):
         self.assertEqual(ignored, ["help has unknown key 'pages' - Celerp reads only \"dir\""])
 
     def test_template_ships_a_help_page(self):
-        help_dir = MODULE / lint._load_manifest(MODULE / "__init__.py")[0]["help"]["dir"]
+        help_dir = _module_help_dir()
         pages = sorted(help_dir.glob("*.json"))
         self.assertTrue(pages)
         for page in pages:
@@ -1289,7 +1299,7 @@ class TestHelpPages(unittest.TestCase):
         self.assertEqual(self._check(raw={"notes.txt": "not a page"}), [])
 
     def test_the_template_pages_pass(self):
-        help_dir = MODULE / lint._load_manifest(MODULE / "__init__.py")[0]["help"]["dir"]
+        help_dir = _module_help_dir()
         self.assertTrue(sorted(help_dir.glob("*.json")))
         self.assertEqual([p for p in lint.check(MODULE)[0] if p.startswith("help page")], [])
 
