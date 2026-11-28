@@ -3,9 +3,9 @@
 super cap, leave accrual, gross to net, and table selection.
 
 The expected amounts are worked by hand from the coefficients in the shipped
-tables. Those tables are still unverified, so these tests prove the engine does
-the ATO's arithmetic, not that the coefficients are the ATO's. That is
-test_golden.py's job.
+tables, so these tests prove the engine does the ATO's arithmetic. Whether the
+coefficients are the ATO's is test_golden.py's job (FY2026-27 is verified
+there; FY2024-25 and FY2025-26 are not).
 """
 from __future__ import annotations
 
@@ -164,10 +164,11 @@ def test_fy2026_27_scales_3_to_6(earnings, profile, expected):
     assert payg.withholding(earnings, "weekly", profile, FY27) == expected
 
 
-def test_fy2026_27_has_every_scale_but_stays_unverified():
+def test_fy2026_27_has_every_scale_and_is_verified():
     assert set(FY27.scales) == {"1", "2", "3", "5", "6"}
     assert set(FY27.stsl) == {"tft_or_foreign", "no_tft"}
-    assert FY27.status == "unverified"
+    assert FY27.status == "verified"
+    assert (FY25.status, FY26.status) == ("unverified", "unverified")
 
 
 def test_fy2025_26_still_refuses_study_loans():
@@ -179,17 +180,20 @@ LOAN = payg.TaxProfile(study_loan=True)
 
 
 @pytest.mark.parametrize("earnings,period,profile,expected", [
-    # Schedule 1 299 + Schedule 8 (0.15 x 1500.99 - 200.5615 = 24.59 -> 25)
-    (D("1500"), "weekly", LOAN, D("324")),
-    (D("3000"), "fortnightly", LOAN, D("648")),
+    # Unrounded parts added, then rounded once (as the ATO calculator does):
+    # Schedule 1 298.5849 + Schedule 8 (0.15 x 1500.99 - 200.5615 = 24.587) = 323.17
+    (D("1500"), "weekly", LOAN, D("323")),
+    (D("3000"), "fortnightly", LOAN, D("646")),
+    # where rounding each part separately would differ: 247.3849 + 0.587 = 247.97
+    (D("1340"), "weekly", LOAN, D("248")),
     # under $1,337 the component is nil
     (D("1000"), "weekly", LOAN, D("138")),
-    # top band is 10% of all earnings: 1225 + 400
+    # top band is 10% of all earnings: 1224.6949 + 400.099 = 1624.79
     (D("4000"), "weekly", LOAN, D("1625")),
-    # no tax-free threshold: Scale 1 409 + 77 (0.15 x 1500.99 - 148.0615)
+    # no tax-free threshold: Scale 1 408.6659 + 77.087 (0.15 x 1500.99 - 148.0615)
     (D("1500"), "weekly", payg.TaxProfile(study_loan=True, tax_free_threshold=False), D("486")),
-    # foreign resident uses the tax-free-threshold column: Scale 3 929 + 260
-    (D("3000"), "weekly", payg.TaxProfile(study_loan=True, residency="foreign"), D("1189")),
+    # foreign resident uses the tax-free-threshold column: 928.6355 + 259.7156 = 1188.35
+    (D("3000"), "weekly", payg.TaxProfile(study_loan=True, residency="foreign"), D("1188")),
     # no TFN: the flat rate only, no component
     (D("1000"), "weekly", payg.TaxProfile(study_loan=True, tfn_status="not_provided"), D("470")),
 ])

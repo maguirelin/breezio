@@ -7,8 +7,9 @@ The ATO's method, step by step:
    weekly: ignore cents; fortnightly: halve, ignore cents;
    monthly: add a cent if the cents are 33, multiply by 3/13, ignore cents;
    quarterly: divide by 13, ignore cents. Then add 99 cents.
-2. Withholding y = a*x - b, with a and b from the band x falls below, rounded
-   to the nearest dollar (50 cents rounds up). Never below zero.
+2. Withholding y = a*x - b, with a and b from the band x falls below. With a
+   study loan, add the unrounded Schedule 8 component. Round the total to the
+   nearest dollar (50 cents rounds up). Never below zero.
 3. Back to the period: fortnightly y*2; monthly y*13/3, rounded to the nearest
    dollar; quarterly y*13.
 
@@ -75,12 +76,16 @@ def weekly_equivalent(earnings: Decimal, period: str) -> Decimal:
     return base + NINETY_NINE
 
 
-def weekly_withholding(x: Decimal, bands) -> Decimal:
+def weekly_amount(x: Decimal, bands) -> Decimal:
+    """y = a*x - b for the band x falls in, unrounded and never below zero."""
     for band in bands:
         if band.below is None or x < band.below:
-            y = band.a * x - band.b
-            return max(_nearest_dollar(y), Decimal("0"))
+            return max(band.a * x - band.b, Decimal("0"))
     raise TableError("no band matched")  # unreachable: parse_table requires an open last band
+
+
+def weekly_withholding(x: Decimal, bands) -> Decimal:
+    return _nearest_dollar(weekly_amount(x, bands))
 
 
 def withholding(earnings: Decimal, period: str, profile: TaxProfile, table: TaxTable) -> Decimal:
@@ -93,19 +98,22 @@ def withholding(earnings: Decimal, period: str, profile: TaxProfile, table: TaxT
         key = "foreign" if profile.residency == "foreign" else "resident"
         return _floor(_floor(earnings) * table.no_tfn_rates[key])
     x = weekly_equivalent(earnings, period)
-    total = _to_period(weekly_withholding(x, table.bands(scale)), period)
+    weekly = weekly_amount(x, table.bands(scale))
     if profile.study_loan:
-        total += _to_period(weekly_withholding(x, study_loan_bands(profile, table)), period)
-    return total
+        weekly += weekly_amount(x, study_loan_bands(profile, table))
+    return _to_period(_nearest_dollar(weekly), period)
 
 
 def study_loan_bands(profile: TaxProfile, table: TaxTable):
     """Schedule 8: the study and training support loan component.
 
-    Its own coefficients on the same weekly earnings x, rounded to the nearest
-    dollar and converted to the period on their own, then added to the
-    Schedule 1 amount. Foreign residents and anyone claiming the tax-free
-    threshold use one table; residents not claiming it use the other.
+    Its own coefficients on the same weekly earnings x. The unrounded component
+    is added to the unrounded Schedule 1 amount and the sum is rounded once, then
+    converted to the period. That is how the ATO's Tax Withheld Calculator does
+    it (checked 29 Nov 2026: $1,340, $1,346 and $1,500 a week with a loan give
+    $248, $251 and $323; rounding the two parts separately gives $248, $250 and
+    $324). Foreign residents and anyone claiming the tax-free threshold use one
+    table; residents not claiming it use the other.
     """
     key = ("tft_or_foreign" if profile.residency == "foreign" or profile.tax_free_threshold
            else "no_tft")

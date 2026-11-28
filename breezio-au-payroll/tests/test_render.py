@@ -83,7 +83,7 @@ def test_create_from_the_form_and_review_the_draft(env):
     assert url.startswith("/payroll/pay-runs/")
     page = env.get(url).text
     assert "Jo Citizen" in page and "3,040.00" in page and "610.00" in page
-    assert "unverified" in page              # the table warning
+    assert "unverified" not in page          # FY2026-27 is verified: no warning
     assert "Add a pay line" in page and "Finalise" in page
     assert "Payslip PDF" not in page         # not issued for a draft
     listing = env.get("/payroll/pay-runs").text
@@ -126,7 +126,11 @@ def test_finalise_post_and_download(env, verified):
 
 def test_finalise_refusal_is_shown_as_a_toast(env):
     _staff(env)
-    url = _create(env)
+    r = env.post("/payroll/pay-runs/create", data={**RUN, "period_start": "2025-07-31",
+                                                   "period_end": "2025-08-13",
+                                                   "payment_date": "2025-08-14"})
+    url = r.headers["HX-Redirect"]
+    assert "unverified" in env.get(url).text  # FY2025-26 is not verified: the warning shows
     r = env.post(f"{url}/finalise")
     assert r.status_code == 409 and "unverified" in r.headers["HX-Trigger"]
 

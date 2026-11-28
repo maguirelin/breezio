@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: LicenseRef-Breezio-Proprietary
 """Pay runs end to end: draft, edit, finalise, journal, post, bank file, payslip.
 
-The shipped FY2026-27 table is unverified, and a real pay run must refuse it.
-These tests check that refusal, then swap in a copy marked verified so the rest
-of the lifecycle can run.
+FY2026-27 is verified, so its runs can be finalised. FY2025-26 is not, and a
+real pay run must refuse it; that refusal is tested with a 2025 payment date.
+The `verified` fixture is kept for tests that must not depend on which shipped
+tables are verified.
 """
 from __future__ import annotations
 
@@ -92,7 +93,7 @@ def test_editing_lines_recalculates(env):
 
 def test_finalise_refuses_an_unverified_table(env):
     _employee(env)
-    run = _run(env)
+    run = _run(env, period_start="2025-07-31", period_end="2025-08-13", payment_date="2025-08-14")
     r = env.api.post(f"{API}/pay-runs/{run['id']}/finalise")
     assert r.status_code == 409 and "unverified" in r.json()["detail"]
     assert env.api.get(f"{API}/pay-runs/{run['id']}").json()["status"] == "draft"

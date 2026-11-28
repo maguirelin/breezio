@@ -147,7 +147,7 @@ def test_preview_adds_the_study_loan_component(env):
     item = _employee(env, tfn=VALID_TFN, study_loan=True)
     r = env.api.post(f"{API}/preview", json={
         "employee_id": item["id"], "payment_date": "2026-07-09", "lines": [{"amount": "3000"}]})
-    assert r.status_code == 200 and r.json()["payg"] == "648"
+    assert r.status_code == 200 and r.json()["payg"] == "646"   # ATO calculator: $646
 
 
 def test_preview_caps_super_at_the_annual_base(env):

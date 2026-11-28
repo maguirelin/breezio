@@ -2,8 +2,8 @@
   "financial_year": "2026-27",
   "effective_from": "2026-07-01",
   "effective_to": "2027-06-30",
-  "status": "unverified",
-  "source": "Scales 1-6 entered on 2026-11-28 from the ATO's Schedule 1 coefficients for payments on or after 1 July 2026 (15% rate), supplied by the user as screenshots; Scale 4 (no TFN) rates confirmed as 47% resident and 45% foreign. Schedule 8 (study and training support loans) entered the same day from the user's screenshot. Maximum contribution base $270,830 per financial year (Payday Super) from the ATO page 'Maximum contribution base', last updated 13 October 2026: $32,500 concessional cap x 100 / 12, rounded down to $10. Still to do before status can be verified: golden cases from the ATO Tax Withheld Calculator in tests/test_golden.py.",
+  "status": "verified",
+  "source": "Scales 1-6 entered on 2026-11-28 from the ATO's Schedule 1 coefficients for payments on or after 1 July 2026 (15% rate), supplied by the user as screenshots; Scale 4 (no TFN) rates confirmed as 47% resident and 45% foreign. Schedule 8 (study and training support loans) entered the same day from the user's screenshot. Maximum contribution base $270,830 per financial year (Payday Super) from the ATO page 'Maximum contribution base', last updated 13 October 2026: $32,500 concessional cap x 100 / 12, rounded down to $10. Verified on 2026-11-29: 30 cases from the ATO Tax Withheld Calculator (tests/test_golden.py) match, covering every Scale 2 band, all pay periods, Scales 1, 3, 4, 5 and 6, and the study loan component; verification approved by the user.",
   "scales": {
     "1": [[188, 0.15, 0.15], [371, 0.2084, 11.0185], [515, 0.179, 0.1066], [932, 0.3227, 74.1674], [2246, 0.32, 71.6508], [3303, 0.39, 228.8816], [null, 0.47, 493.1893]],
     "2": [[362, 0.0, 0.0], [538, 0.15, 54.3462], [673, 0.25, 108.2135], [721, 0.17, 54.3473], [865, 0.179, 60.8377], [1282, 0.3227, 185.1935], [2596, 0.32, 181.7319], [3653, 0.39, 363.4627], [null, 0.47, 655.7704]],
